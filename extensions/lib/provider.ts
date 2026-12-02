@@ -369,6 +369,8 @@ interface ProviderDiagnostics {
   promptFallbackReason?: string;
   /** The fallback started a fresh agy conversation because the transcript diverged. */
   conversationRestarted?: boolean;
+  /** Positive native per-turn cache reads; absent if none were reported. */
+  cacheReadTokens?: number;
   deniedActions: number;
 }
 
@@ -739,6 +741,7 @@ interface SuspendedTurn {
   bridgeToolsKey: string;
   /** Image staging cleanups owned by the suspended turn. */
   imageCleanups: Array<() => Promise<void>>;
+  diagnostics?: ProviderDiagnostics;
 }
 
 interface ConversationSyncState {
@@ -958,6 +961,7 @@ export function createAgyStreamSimple(
           deliveredByCall.length > 0 &&
           deliveredByCall.every((entry) => entry.bodies.length > 0);
         let end: ProviderRunEnd;
+        let turnDiagnostics: ProviderDiagnostics | undefined;
         let executedRawModelId: AgyModelId;
         let activeSystemPrompt = systemPrompt;
         // Compared against a persisted hash, never against a stored prompt.
@@ -969,6 +973,7 @@ export function createAgyStreamSimple(
           activeSystemPromptHash = textFingerprint(activeSystemPrompt ?? "");
           activeBridgeToolsKey = prior.bridgeToolsKey;
           prior.ownership?.assertValid();
+          turnDiagnostics = prior.diagnostics;
           suspendedByDir.delete(skey);
           const resumeCleanups = [...prior.imageCleanups];
           // Deliver by bridge park id (what agy waits on), matched via the
@@ -1037,13 +1042,12 @@ export function createAgyStreamSimple(
               // Session-store failures must never block a turn.
             }
           }
-          if (!resume && hasPriorAssistantTurn && stored) {
-            if (
-              stored.last_conversation_id &&
-              stored.last_model === model.id &&
-              transcriptContinuesConversation(stored.last_transcript_anchor, messages)
-            ) {
+          let rejectedSavedConversation = false;
+          if (!resume && stored?.last_conversation_id && stored.last_model === model.id) {
+            if (transcriptContinuesConversation(stored.last_transcript_anchor, messages)) {
               resume = stored.last_conversation_id;
+            } else {
+              rejectedSavedConversation = true;
             }
           }
           const bridgedTools = projectBridgeTools(options?.tools ?? deps.tools ?? [], {
@@ -1077,9 +1081,11 @@ export function createAgyStreamSimple(
             conversational[sync.syncedInputCount]?.role === "assistant" &&
             transcriptFingerprint([conversational[sync.syncedInputCount]]) !== sync.syncedAssistantFingerprint;
           const deltaFailureReason = !resume
-            ? "no conversation to resume"
+            ? rejectedSavedConversation
+              ? "saved conversation could not be matched to this transcript; started fresh"
+              : "no conversation to resume"
             : !sync
-              ? "no synchronized in-memory prompt"
+              ? "no synchronized prompt record"
               : sync.conversationId !== resume
                 ? "conversation changed"
                 : sync.systemPromptHash !== activeSystemPromptHash
@@ -1124,17 +1130,13 @@ export function createAgyStreamSimple(
               bridgedToolNames: bridgedTools.map((tool) => tool.name),
             });
           }
-          const nextDiagnostics: ProviderDiagnostics = {
-            ...providerDiagnostics.get(skey),
+          turnDiagnostics = {
             promptMode: canDelta ? "delta" : "full",
-            promptFallbackReason: canDelta ? undefined : deltaFailureReason,
+            promptFallbackReason: deltaFailureReason,
+            ...(conversationRestarted ? { conversationRestarted: true } : {}),
             deniedActions: providerDiagnostics.get(skey)?.deniedActions ?? 0,
           };
-          // Absent rather than stale: a later turn that resumed normally must
-          // not keep reporting the restart from an earlier one.
-          if (conversationRestarted) nextDiagnostics.conversationRestarted = true;
-          else delete nextDiagnostics.conversationRestarted;
-          providerDiagnostics.set(skey, nextDiagnostics);
+          providerDiagnostics.set(skey, turnDiagnostics);
           // Capture before execution: later invocations can resolve a different
           // profile while this child remains parked on its original target.
           executedRawModelId = validateAgyModelId(
@@ -1197,6 +1199,7 @@ export function createAgyStreamSimple(
             systemPrompt: activeSystemPrompt,
             bridgeToolsKey: activeBridgeToolsKey,
             imageCleanups: pendingImageCleanups,
+            diagnostics: turnDiagnostics,
           });
           for (const toolCall of toolCalls) {
             output.content.push(toolCall);
@@ -1212,11 +1215,16 @@ export function createAgyStreamSimple(
           return;
         }
         const result = end.result;
-        const previousDiagnostics = providerDiagnostics.get(skey);
-        providerDiagnostics.set(skey, {
-          ...previousDiagnostics,
-          deniedActions: result.deniedActions?.length ?? 0,
-        });
+        // A late completion must not attach its usage to a newer prompt (or
+        // recreate a diagnostic after shutdown cleared it).
+        if (turnDiagnostics && providerDiagnostics.get(skey) === turnDiagnostics) {
+          const cacheReadTokens = result.usage?.cacheRead;
+          providerDiagnostics.set(skey, {
+            ...turnDiagnostics,
+            deniedActions: result.deniedActions?.length ?? 0,
+            ...(cacheReadTokens !== undefined && cacheReadTokens > 0 ? { cacheReadTokens } : {}),
+          });
+        }
         setActivityStatus(undefined);
 
         if (thinkingIndex !== -1) {

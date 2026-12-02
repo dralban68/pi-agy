@@ -4,16 +4,17 @@ import * as path from "node:path";
 import {
   checkAgyUsage,
   inspectAgyAgents,
-  inspectAgyModels,
   inspectAgyVersion,
   isAgyModel,
   isAgyQuotaExhausted,
   type AgyUsageSnapshot,
 } from "./cli.js";
 import { getDefaultConfigPath, loadAgyConfigState } from "./config.js";
+import { inspectAgyModelRoster } from "./inspect.js";
 import { getProviderCatalogProvenance } from "./provider-catalog-store.js";
+import { parseProviderCatalog, slugifyProviderId } from "./provider-models.js";
 import { canonicalDir, getDirLockPath } from "./lock.js";
-import { getProviderStatus } from "./provider.js";
+import { AGY_PROVIDER_ID, getProviderStatus } from "./provider.js";
 import { getDefaultStorePath, getHistory } from "./sessions.js";
 import { formatSubagentCounts } from "./subagents.js";
 import { detectVerifyCommandSource } from "./verify.js";
@@ -45,6 +46,7 @@ export async function runAgyDoctor(
 
   throwIfCancelled(signal);
   let cliAvailable = false;
+  let liveModelRoster: string | undefined;
   try {
     const version = await inspectAgyVersion(resolvedCwd, signal, DOCTOR_TIMEOUT_MS);
     checks.push({
@@ -60,14 +62,15 @@ export async function runAgyDoctor(
 
   if (cliAvailable) {
     const [modelsResult, agentsResult, usageResult] = await Promise.allSettled([
-      inspectAgyModels(resolvedCwd, signal, DOCTOR_TIMEOUT_MS),
+      inspectAgyModelRoster(resolvedCwd, signal, DOCTOR_TIMEOUT_MS),
       inspectAgyAgents(resolvedCwd, signal, DOCTOR_TIMEOUT_MS),
       checkAgyUsage(resolvedCwd, signal, DOCTOR_TIMEOUT_MS),
     ]);
 
     throwIfCancelled(signal);
     if (modelsResult.status === "fulfilled") {
-      const entries = Object.entries(modelsResult.value);
+      liveModelRoster = modelsResult.value.raw;
+      const entries = Object.entries(modelsResult.value.aliases);
       checks.push({
         name: "Models",
         status: entries.length ? "ok" : "warn",
@@ -108,6 +111,9 @@ export async function runAgyDoctor(
     checks.push({ name: "Quota", status: "info", detail: "skipped because the CLI check failed" });
   }
 
+  const modelScope = await userModelScopeCheck(liveModelRoster, signal);
+  if (modelScope) checks.push(modelScope);
+  throwIfCancelled(signal);
   checks.push(await configCheck(signal));
   throwIfCancelled(signal);
   checks.push(await providerCheck(resolvedCwd, signal));
@@ -156,6 +162,63 @@ function formatAgyDoctorReport(cwd: string, checks: AgyDoctorCheck[]): string {
     `agy doctor — ${cwd}`,
     ...checks.map((check) => `${icon[check.status]} ${check.name}: ${check.detail}`),
   ].join("\n");
+}
+
+// Diagnose only concrete provider-qualified references. Pi owns glob/fuzzy
+// resolution and effective scope (project trust, overrides, and --models).
+const EXACT_MODEL_SCOPE = /^antigravity\s*\/\s*([a-z0-9][a-z0-9._-]*)(?::(off|minimal|low|medium|high|xhigh|max))?$/i;
+const MODEL_SCOPE_CHECK = "User enabledModels";
+
+async function userModelScopeCheck(raw: string | undefined, signal?: AbortSignal): Promise<AgyDoctorCheck | undefined> {
+  const settingsPath = path.join(path.dirname(getDefaultConfigPath()), "settings.json");
+  let scopes: unknown;
+  try {
+    const settings = await readFile(settingsPath, { encoding: "utf8", signal });
+    scopes = JSON.parse(settings.replace(/^\uFEFF/, ""))?.enabledModels;
+  } catch (error) {
+    throwIfCancelled(signal);
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    return { name: MODEL_SCOPE_CHECK, status: "info", detail: "not checked: user settings.json could not be read as JSON" };
+  }
+  if (!Array.isArray(scopes)) return;
+  const refs = new Set<string>();
+  for (const scope of scopes) {
+    const match = typeof scope === "string" && EXACT_MODEL_SCOPE.exec(scope.trim());
+    if (match) refs.add(match.slice(1).filter(Boolean).join(":").toLowerCase());
+  }
+  if (!refs.size) return;
+
+  const live = raw === undefined ? [] : parseProviderCatalog(raw);
+  if (!live.length) return { name: MODEL_SCOPE_CHECK, status: "info", detail: "not checked: live agy catalog unavailable" };
+
+  const ids = new Set(live.map((entry) => entry.id));
+  const tiers = new Map<string, { id: string; effort: string }>();
+  for (const entry of live) {
+    for (const effort of entry.efforts ?? []) {
+      const slug = `${entry.full}-${effort}`.toLowerCase();
+      const target = { id: entry.id, effort };
+      tiers.set(slug, target);
+      tiers.set(slugifyProviderId(slug), target);
+    }
+  }
+  const issues: string[] = [];
+  for (const ref of refs) {
+    const [id, override] = ref.split(":");
+    if (ids.has(id)) continue;
+    const reference = `${AGY_PROVIDER_ID}/${ref}`;
+    const tier = tiers.get(id);
+    issues.push(tier
+      ? `${reference}: use ${AGY_PROVIDER_ID}/${tier.id}:${override ?? tier.effort}`
+      : `${reference}: not listed in the live catalog`);
+  }
+  if (!issues.length) {
+    return { name: MODEL_SCOPE_CHECK, status: "ok", detail: "all exact Antigravity model references are listed in the live catalog" };
+  }
+  return {
+    name: MODEL_SCOPE_CHECK,
+    status: "warn",
+    detail: `${issues.slice(0, 8).join("; ")}${issues.length > 8 ? `; +${issues.length - 8} more` : ""}. See /model for available choices.`,
+  };
 }
 
 function quotaCheck(snapshot: AgyUsageSnapshot | undefined): AgyDoctorCheck {
@@ -359,11 +422,17 @@ async function providerCheck(cwd: string, signal?: AbortSignal): Promise<AgyDoct
     if (status.driver?.subagents && status.driver.state === "running") {
       parts.push(formatSubagentCounts(status.driver.subagents));
     }
-    if (status.diagnostics?.promptMode) {
-      const restarted = status.diagnostics.conversationRestarted ? ", fresh conversation" : "";
-      parts.push(`last prompt ${status.diagnostics.promptMode}${status.diagnostics.promptFallbackReason ? ` (${status.diagnostics.promptFallbackReason}${restarted})` : ""}`);
+    const diagnostics = status.diagnostics;
+    if (diagnostics?.promptMode === "delta") {
+      parts.push("last prompt: new messages only (delta)");
+    } else if (diagnostics?.promptMode === "full") {
+      const restarted = diagnostics.conversationRestarted ? "; started fresh" : "";
+      parts.push(`last prompt: full context${diagnostics.promptFallbackReason ? ` (${diagnostics.promptFallbackReason}${restarted})` : ""}`);
     }
-    if (status.diagnostics) parts.push(`${status.diagnostics.deniedActions} denied action(s) last turn`);
+    if (diagnostics?.cacheReadTokens !== undefined) {
+      parts.push(`last turn: ${diagnostics.cacheReadTokens} cache-read tokens`);
+    }
+    if (diagnostics) parts.push(`${diagnostics.deniedActions} denied action(s) last turn`);
     parts.push(catalog.source === "empty"
       ? "catalog empty"
       : `catalog ${catalog.source} (${catalog.count} models${catalog.ageMs === undefined ? "" : `, observed ${Math.floor(catalog.ageMs / 60_000)}m ago`})`);

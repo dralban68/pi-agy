@@ -5,6 +5,11 @@ reasoning belong in the commit body. Group by release only; themed subsections a
 for releases big enough to need them.
 -->
 
+## Unreleased
+
+- `/agy doctor` checks exact Antigravity IDs in your user `enabledModels`, suggests Pi syntax for known effort slugs, and skips the check when the live catalog is unavailable.
+- `/agy doctor` explains whether the last prompt used full context or just new messages and shows cache-read tokens when reported.
+
 ## 0.8.4
 
 - A provider turn keeps its warm `agy` for fifteen minutes, the upstream cache lifetime, instead of five.

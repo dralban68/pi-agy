@@ -273,7 +273,16 @@ export async function inspectAgyModels(
   signal?: AbortSignal,
   timeoutMs?: number,
 ): Promise<AgyModelCatalog> {
-  const output = await runPreflightCommand(
+  return (await inspectAgyModelRoster(cwd, signal, timeoutMs)).aliases;
+}
+
+/** One live probe for consumers that need both aliases and the raw roster. */
+export async function inspectAgyModelRoster(
+  cwd: string,
+  signal?: AbortSignal,
+  timeoutMs?: number,
+): Promise<{ aliases: AgyModelCatalog; raw: string }> {
+  const raw = await runPreflightCommand(
     ["models"],
     cwd,
     signal,
@@ -281,9 +290,9 @@ export async function inspectAgyModels(
     true,
     timeoutMs,
   );
-  const catalog = parseModelCatalog(output);
-  if (Object.keys(catalog).length > 0) updateModelCatalog(catalog, cwd);
-  return catalog;
+  const aliases = parseModelCatalog(raw);
+  if (Object.keys(aliases).length > 0) updateModelCatalog(aliases, cwd);
+  return { aliases, raw };
 }
 
 /** Raw delegation roster; successful empty/malformed output is not availability. */

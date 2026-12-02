@@ -34,6 +34,7 @@ import type { Provider } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
 import piAgyExtension from "../extensions/index.js";
+import { runAgyDoctor } from "../extensions/lib/doctor.js";
 import { withDirLock } from "../extensions/lib/lock.js";
 import { AGY_PROVIDER_ID, closeProviderDrivers } from "../extensions/lib/provider.js";
 
@@ -458,13 +459,13 @@ describe("provider streamSimple", () => {
     });
   });
 
-  it("does not append another session's transcript to a recorded conversation", async () => {
+  it("starts fresh and explains why when a saved conversation belongs to another transcript", async () => {
     await withIsolatedAgentDir(async () => {
-      const settle = (turns: number): Promise<void> => waitFor(() => seen.length >= turns, `recorded turn ${turns}`);
       const dir = await mkdtemp(path.join(os.tmpdir(), "pi-agy-resume-other-"));
       const seen: Array<string | undefined> = [];
+      const factory = createRecordingFactory();
       const session = (): ((model: { id: string }, messages: unknown[], options: object) => unknown) =>
-        createAgyStreamSimple(createRecordingFactory(), {
+        createAgyStreamSimple(factory, {
           entries: [...TEST_CATALOG],
           dir,
           runner: makeStaticRunner(async (request) => {
@@ -474,27 +475,32 @@ describe("provider streamSimple", () => {
         }) as never;
 
       const mine = [userMessage("one")];
+      let start = factory.events.length;
       session()({ id: "gemini-3-8-flash" }, mine, {});
-      await settle(1);
+      await waitForStreamEnd(factory, start);
+      start = factory.events.length;
       session()(
         { id: "gemini-3-8-flash" },
         [...mine, { role: "assistant", content: "ok" }, userMessage("two")],
         {},
       );
-      await settle(2);
-      seen.length = 0;
+      await waitForStreamEnd(factory, start);
+      assert.deepEqual(seen, [undefined, "conv-a"]);
 
       // Another Pi session in the same workspace and model. It has prior
       // assistant turns, and the record is claimable by model alone — but this
       // transcript is not the one that conversation consumed, so it must start
       // its own instead of appending to a stranger's conversation.
+      start = factory.events.length;
       session()(
         { id: "gemini-3-8-flash" },
         [userMessage("unrelated"), { role: "assistant", content: "other provider" }, userMessage("go")],
         {},
       );
-      await settle(1);
-      assert.deepEqual(seen, [undefined]);
+      await waitForStreamEnd(factory, start);
+      assert.deepEqual(seen, [undefined, "conv-a", undefined]);
+      assert.equal(getProviderStatus(dir).diagnostics?.promptFallbackReason,
+        "saved conversation could not be matched to this transcript; started fresh");
     });
   });
 
@@ -593,6 +599,9 @@ describe("provider streamSimple", () => {
             truncated: false,
             conversationId: "conv-delta",
             activity: [],
+            ...(prompts.length === 2
+              ? { usage: { input: 5, output: 1, cacheRead: 90, cacheWrite: 0, totalTokens: 96 } }
+              : {}),
             ...(prompts.length === 6 ? { deniedActions: [{ action: "write" }] } : {}),
           };
         }),
@@ -618,6 +627,12 @@ describe("provider streamSimple", () => {
         promptMode: "delta",
         promptFallbackReason: undefined,
         deniedActions: 0,
+        cacheReadTokens: 90,
+      });
+      await withFakeAgy("", async () => {
+        const report = await runAgyDoctor(dir);
+        assert.match(report.text, /last prompt: new messages only \(delta\)/);
+        assert.match(report.text, /last turn: 90 cache-read tokens/);
       });
 
       // Turn 3: /tree rewind (changed prefix) -> falls back to full prompt
@@ -631,6 +646,11 @@ describe("provider streamSimple", () => {
       assert.match(prompts[2], /System instructions:\nBe helpful\./);
       assert.match(prompts[2], /Conversation history/);
       assert.match(prompts[2], /Current message:\nthird question/);
+      await withFakeAgy("", async () => {
+        const report = await runAgyDoctor(dir);
+        assert.match(report.text, /last prompt: full context \(earlier transcript changed; started fresh\)/);
+        assert.doesNotMatch(report.text, /cache-read tokens/);
+      });
 
       // Turn 4: replaced assistant reply (same prefix, different assistant content) -> falls back to full prompt
       start = factory.events.length;
@@ -719,7 +739,13 @@ describe("provider streamSimple", () => {
         },
         resume: async (got) => {
           delivered.push(...got);
-          return { kind: "done" as const, result: { text: "both read", truncated: false, conversationId: "conv-par", activity: [] } };
+          return {
+            kind: "done" as const,
+            result: {
+              text: "both read", truncated: false, conversationId: "conv-par", activity: [],
+              usage: { input: 5, output: 1, cacheRead: 42, cacheWrite: 0, totalTokens: 48 },
+            },
+          };
         },
         cancel: () => {},
       };
@@ -756,6 +782,8 @@ describe("provider streamSimple", () => {
           { callId: "p2", text: "content B", isError: false },
         ]);
         assert.equal(getProviderStatus(dir).suspended.length, 0);
+        assert.equal(getProviderStatus(dir).diagnostics?.promptMode, "full");
+        assert.equal(getProviderStatus(dir).diagnostics?.cacheReadTokens, 42);
 
         // Next user turn after parked resume uses delta prompt.
         const start3 = factory.events.length;

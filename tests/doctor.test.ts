@@ -1,11 +1,31 @@
 import assert from "node:assert/strict";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
 
 import { runAgyDoctor } from "../extensions/lib/doctor.js";
 import { withFakeAgy } from "./helpers.js";
+
+const liveRoster = [
+  "gemini-4-neon-low\tGemini 4 Neon (Low)",
+  "gemini-4-neon-high\tGemini 4 Neon (High)",
+  "gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)",
+  "gemini-pro-orchestrator-argon\tOrchestrator (Argon)",
+].join("\n");
+const doctorUsage = JSON.stringify({
+  groups: [{ name: "Gemini Models", buckets: [{ remainingFraction: 0.5 }] }],
+});
+
+async function writeUserModelScopes(bin: string, enabledModels: unknown[]) {
+  const agentDir = path.join(bin, "agent");
+  // withFakeAgy restores the original environment when the test ends.
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  await mkdir(agentDir, { recursive: true });
+  const settingsPath = path.join(agentDir, "settings.json");
+  await writeFile(settingsPath, JSON.stringify({ enabledModels }));
+  return settingsPath;
+}
 
 describe("agy doctor", () => {
   it("reports CLI, models, quota, local state, and the repository gate", async () => {
@@ -59,6 +79,53 @@ describe("agy doctor", () => {
       }
     }, 0, 0, "", "", usage, 0, "gemini-3.8-flash-medium");
   });
+
+  it("explains exact user model references without editing them or probing twice", async () => {
+    const cwd = await mkdtemp(path.join(os.tmpdir(), "pi-agy-doctor-model-scope-"));
+    const scopes = [
+      "antigravity/gemini-4-argon",
+      "antigravity/gemini-3-8-flash",
+      "antigravity/gemini-4-neon-low",
+      "antigravity/gemini-4-neon-low:high",
+      "Antigravity/Gemini-4-Neon:high",
+      "antigravity/gemini-4-hydrogen-low",
+      "antigravity/gemini-pro-orchestrator-argon",
+      "antigravity/gemini-4-*-high",
+      "another-provider/gemini-4-argon",
+      null,
+    ];
+    await withFakeAgy("", async (bin) => {
+      const settingsPath = await writeUserModelScopes(bin, scopes);
+      const report = await runAgyDoctor(cwd);
+      const check = report.checks.find(({ name }) => name === "User enabledModels");
+      assert.deepEqual(check, {
+        name: "User enabledModels",
+        status: "warn",
+        detail: "antigravity/gemini-4-argon: not listed in the live catalog; "
+          + "antigravity/gemini-3-8-flash: not listed in the live catalog; "
+          + "antigravity/gemini-4-neon-low: use antigravity/gemini-4-neon:low; "
+          + "antigravity/gemini-4-neon-low:high: use antigravity/gemini-4-neon:high. See /model for available choices.",
+      });
+      assert.equal(await readFile(settingsPath, "utf8"), JSON.stringify({ enabledModels: scopes }));
+      assert.equal(await readFile(path.join(bin, "model-invocations"), "utf8"), "models\n");
+    }, 0, 0, "", "", doctorUsage, 0, liveRoster);
+  });
+
+  for (const [label, raw, failure] of [
+    ["failed discovery with partial stdout", liveRoster, "temporarily unavailable"],
+    ["empty discovery", "", ""],
+  ]) {
+    it(`does not diagnose stale IDs after ${label}`, async () => {
+      const cwd = await mkdtemp(path.join(os.tmpdir(), "pi-agy-doctor-no-catalog-"));
+      await withFakeAgy("", async (bin) => {
+        await writeUserModelScopes(bin, ["antigravity/gemini-4-argon"]);
+        const report = await runAgyDoctor(cwd);
+        assert.match(report.text, /• User enabledModels: not checked: live agy catalog unavailable/);
+        assert.doesNotMatch(report.text, /gemini-4-argon|not listed in the live catalog/);
+        if (failure) assert.match(report.text, /✗ Models: .*temporarily unavailable/);
+      }, 0, 0, "", "", doctorUsage, 0, raw, "fake-agent", "", failure);
+    });
+  }
 
   it("keeps provider runtime state when the config file is unreadable", async () => {
     const cwd = await mkdtemp(path.join(os.tmpdir(), "pi-agy-doctor-bad-config-"));

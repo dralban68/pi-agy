@@ -26,6 +26,7 @@ export async function withFakeAgy<T>(
   ].join("\n"),
   agentsOutput = "fake-agent",
   agentsFailureOutput = "",
+  modelsFailureOutput = "",
 ): Promise<T> {
   const delaySeconds = (delayMs / 1000).toFixed(3);
   const hangSeconds = (hangAfterOutputMs / 1000).toFixed(3);
@@ -34,6 +35,7 @@ export async function withFakeAgy<T>(
   const modelsEncoded = Buffer.from(modelsOutput).toString("base64");
   const agentsEncoded = Buffer.from(agentsOutput).toString("base64");
   const agentsFailureEncoded = Buffer.from(agentsFailureOutput).toString("base64");
+  const modelsFailureEncoded = Buffer.from(modelsFailureOutput).toString("base64");
   const bin = await mkdtemp(path.join(os.tmpdir(), "pi-agy-bin-"));
   // Output travels via a file: argv strings are capped at ~128 KB, which
   // megabyte-scale payloads would exceed.
@@ -54,8 +56,13 @@ case "$1" in
     echo
     ;;
   models)
+    printf '%s\n' models >> "$dir/model-invocations"
     printf '%s' '${modelsEncoded}' | base64 -d
     echo
+    if [ -n '${modelsFailureEncoded}' ]; then
+      printf '%s' '${modelsFailureEncoded}' | base64 -d >&2
+      exit 1
+    fi
     echo "gemini-9.9-flash-medium is deprecated, use the latest" >&2
     ;;
   agents)
