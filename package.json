@@ -1,6 +1,6 @@
 {
   "name": "@juanbenjumea/pi-agy",
-  "version": "0.8.4",
+  "version": "0.8.5",
   "description": "Antigravity (agy) provider and delegation for Pi — /model picker, background tasks, loopback MCP tool bridge, quota awareness, and repo verification.",
   "type": "module",
   "license": "MIT",
@@ -66,6 +66,11 @@
     "@sinclair/typebox": "^0.34.41",
     "@types/node": "^22.20.4",
     "typescript": "^5.0.0"
+  },
+  "overrides": {
+    "cross-spawn": "7.1.2",
+    "minimatch": "11.0.10",
+    "ws": "8.23.1"
   },
   "engines": {
     "node": ">=20.3.0"
