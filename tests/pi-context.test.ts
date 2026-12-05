@@ -41,9 +41,17 @@ import {
 import { CATALOG, MODEL } from "./fixtures/pi-context-extension.js";
 import { toProviderModelDef } from "../extensions/lib/provider-models.js";
 
-const piCli = fileURLToPath(
-  new URL("../node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js", import.meta.url),
-);
+// The package's declared `pi` bin, not a guessed path: the bundle lives under
+// dist/bundle today, and a renamed artifact must not look like a broken test.
+const piCli = (() => {
+  const manifest = fileURLToPath(
+    new URL("../node_modules/@earendil-works/pi-coding-agent/package.json", import.meta.url),
+  );
+  const bin = (JSON.parse(readFileSync(manifest, "utf8")) as { bin?: string | Record<string, string> }).bin;
+  const relative = typeof bin === "string" ? bin : bin?.pi;
+  assert.ok(relative, "pi-coding-agent declares no `pi` bin to drive");
+  return fileURLToPath(new URL(relative, `file://${manifest}`));
+})();
 const extension = fileURLToPath(new URL("./fixtures/pi-context-extension.ts", import.meta.url));
 
 /** One agy turn, as reported natively: cache reads stay their own counter. */

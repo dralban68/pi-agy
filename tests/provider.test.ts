@@ -824,6 +824,88 @@ describe("provider streamSimple", () => {
     });
   });
 
+  it("reads per-step usage and per-step blocks from the same driver turn", async () => {
+    // Both fixes meet here: the turn narrates over several steps and reports
+    // each step's own usage. The blocks must stay split, and the reported
+    // usage must be the last step's (900/60/2100) rather than the cumulative
+    // `result.usage` sum (1900/100/4100), which is what Pi would read as the
+    // context window fill.
+    const raw =
+      [
+        { event: "step_update", step_update: { step_type: "thinking", text_delta: "plan" } },
+        {
+          event: "step_update",
+          step_update: {
+            step_type: "agent_response",
+            text_delta: "First, I check. ",
+            state: "DONE",
+            usage: { input_tokens: 1000, output_tokens: 40, cache_read_tokens: 2000, thinking_tokens: 10 },
+          },
+        },
+        { event: "step_update", step_update: { step_type: "thinking", text_delta: "now answer" } },
+        {
+          event: "step_update",
+          step_update: {
+            step_type: "agent_response",
+            text_delta: "draft with 41",
+            state: "DONE",
+            usage: { input_tokens: 900, output_tokens: 60, cache_read_tokens: 2100, thinking_tokens: 12 },
+          },
+        },
+        {
+          event: "result",
+          result: {
+            status: "SUCCESS",
+            response: "First, I check. The answer is 42.",
+            conversation_id: "conv-step-usage",
+            usage: {
+              input_tokens: 1900,
+              output_tokens: 100,
+              cache_read_tokens: 4100,
+              thinking_tokens: 22,
+              total_tokens: 6100,
+            },
+          },
+        },
+      ]
+        .map((record) => JSON.stringify(record))
+        .join("\n") + "\n";
+    await withFakeAgy(raw, async () => {
+      const dir = await mkdtemp(path.join(os.tmpdir(), "pi-agy-step-usage-blocks-"));
+      try {
+        const factory = createRecordingFactory();
+        const streamSimple = createAgyStreamSimple(factory, {
+          entries: [...TEST_CATALOG],
+          dir,
+          runner: getProviderRunner(dir),
+        });
+        streamSimple({ id: "gemini-3-8-flash" }, [userMessage("answer")], {});
+        await settleStream(factory);
+        assert.deepEqual(doneBlocks(factory), [
+          { type: "thinking", text: "plan" },
+          { type: "text", text: "First, I check. " },
+          { type: "thinking", text: "now answer" },
+          { type: "text", text: "The answer is 42." },
+        ]);
+        const done = factory.events.find((event) => event.type === "done") as unknown as {
+          message: { usage: Record<string, number> };
+        };
+        assert.deepEqual(done.message.usage, {
+          input: 900,
+          output: 60,
+          cacheRead: 2100,
+          cacheWrite: 0,
+          reasoning: 12,
+          totalTokens: 3060,
+          // Pi's own shape; the provider reports tokens, never a price.
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        });
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+  });
+
   it("sends only the delta prompt on synced resumed conversations and falls back on rewind or prompt change", async () => {
     await withIsolatedAgentDir(async () => {
       let currentSystemPrompt = "Be helpful.";
