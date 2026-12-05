@@ -403,8 +403,11 @@ function findAvailableFallbackModel(
  * Retry once when agy fails before emitting any activity (tool step or model
  * response) with a transient error (rate limit, network blip). Zero activity
  * means no tool steps ran, so the retry cannot double-apply edits.
+ *
+ * Exported so tests/retry.test.ts can pin each guard (activity, structured
+ * activity, timeout, structured retryability) without spawning agy.
  */
-async function runWithTransientRetry<T>(
+export async function runWithTransientRetry<T>(
   attempt: (trackProgress: (message: string, kind?: "status" | "activity", meta?: AgyProgressMeta) => void) => Promise<T>,
   onProgress?: (message: string, meta?: AgyProgressMeta) => void,
   signal?: AbortSignal,
