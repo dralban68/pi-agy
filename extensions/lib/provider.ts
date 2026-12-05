@@ -910,34 +910,63 @@ export function createAgyStreamSimple(
         // conversation instead of inheriting stale context.
         const hasPriorAssistantTurn = messages.some((message) => message.role === "assistant");
 
-        let textIndex = -1;
-        let thinkingIndex = -1;
-        const ensureText = (): number => {
-          if (textIndex === -1) {
-            output.content.push({ type: "text", text: "" });
-            textIndex = output.content.length - 1;
-            stream.push({ type: "text_start", contentIndex: textIndex, partial: output });
-          }
-          return textIndex;
+        // agy narrates a turn step by step: a thought, the reply it produced,
+        // the next thought, the next reply. Each stretch keeps its own content
+        // block, so reasoning stays above the text it belongs to instead of
+        // every thought merging into one block and every reply into another.
+        let openText = -1;
+        let openThinking = -1;
+        const textBlocks: number[] = [];
+
+        const closeThinkingBlock = (): void => {
+          if (openThinking === -1) return;
+          const block = output.content[openThinking] as { thinking: string };
+          stream.push({
+            type: "thinking_end",
+            contentIndex: openThinking,
+            content: block.thinking,
+            partial: output,
+          });
+          openThinking = -1;
         };
-        const ensureThinking = (): number => {
-          if (thinkingIndex === -1) {
-            output.content.push({ type: "thinking", thinking: "" });
-            thinkingIndex = output.content.length - 1;
-            stream.push({ type: "thinking_start", contentIndex: thinkingIndex, partial: output });
-          }
-          return thinkingIndex;
+        const closeTextBlock = (): void => {
+          if (openText === -1) return;
+          const block = output.content[openText] as { text: string };
+          stream.push({
+            type: "text_end",
+            contentIndex: openText,
+            content: block.text,
+            partial: output,
+          });
+          openText = -1;
+        };
+        const startThinkingBlock = (): number => {
+          // A thought arriving after text closes that reply: it belongs to the
+          // step that follows, not to the one that already answered.
+          closeTextBlock();
+          output.content.push({ type: "thinking", thinking: "" });
+          openThinking = output.content.length - 1;
+          stream.push({ type: "thinking_start", contentIndex: openThinking, partial: output });
+          return openThinking;
+        };
+        const startTextBlock = (): number => {
+          closeThinkingBlock();
+          output.content.push({ type: "text", text: "" });
+          openText = output.content.length - 1;
+          textBlocks.push(openText);
+          stream.push({ type: "text_start", contentIndex: openText, partial: output });
+          return openText;
         };
 
         const callbacks: ProviderTurnCallbacks = {
           onText: (delta) => {
-            const index = ensureText();
+            const index = openText === -1 ? startTextBlock() : openText;
             const block = output.content[index] as { text: string };
             block.text += delta;
             stream.push({ type: "text_delta", contentIndex: index, delta, partial: output });
           },
           onThinking: (delta) => {
-            const index = ensureThinking();
+            const index = openThinking === -1 ? startThinkingBlock() : openThinking;
             const block = output.content[index] as { thinking: string };
             block.thinking += delta;
             stream.push({ type: "thinking_delta", contentIndex: index, delta, partial: output });
@@ -1163,14 +1192,8 @@ export function createAgyStreamSimple(
           // shadow toolCall blocks so Pi executes them with normal
           // permissions, approvals, and review. The Pi turn delivering the
           // matching toolResults resumes this driver turn.
-          if (thinkingIndex !== -1) {
-            const thinking = (output.content[thinkingIndex] as { thinking: string }).thinking;
-            stream.push({ type: "thinking_end", contentIndex: thinkingIndex, content: thinking, partial: output });
-          }
-          if (textIndex !== -1) {
-            const text = (output.content[textIndex] as { text: string }).text;
-            stream.push({ type: "text_end", contentIndex: textIndex, content: text, partial: output });
-          }
+          closeThinkingBlock();
+          closeTextBlock();
           const parks = end.parks && end.parks.length > 0 ? end.parks : [end.park];
           const calls: SuspendedToolCall[] = [];
           const toolCalls: Array<{
@@ -1227,12 +1250,7 @@ export function createAgyStreamSimple(
         }
         setActivityStatus(undefined);
 
-        if (thinkingIndex !== -1) {
-          const thinking = (output.content[thinkingIndex] as { thinking: string }).thinking;
-          stream.push({ type: "thinking_end", contentIndex: thinkingIndex, content: thinking, partial: output });
-        }
-        const index = textIndex === -1 ? ensureText() : textIndex;
-        const block = output.content[index] as { text: string };
+        closeThinkingBlock();
         // The terminal result is authoritative; activity and the empty-result
         // fallback supply content only when that result has no answer.
         let finalText = result.text ||
@@ -1243,8 +1261,36 @@ export function createAgyStreamSimple(
         }
         if (result.aborted) finalText += "\n\n[note: turn cancelled — response is partial]";
         else if (result.timedOut) finalText += "\n\n[note: turn timed out — response is partial]";
-        block.text = finalText;
-        stream.push({ type: "text_end", contentIndex: index, content: finalText, partial: output });
+        // The terminal answer owns the last reply: it replaces that step's
+        // streamed draft, while the narration of earlier steps stays where it
+        // streamed. Only the tail can be authoritative, never the whole turn,
+        // or the earlier steps' text would repeat inside the final block.
+        const lastText = textBlocks.length > 0 ? textBlocks[textBlocks.length - 1] : -1;
+        const earlierText = textBlocks
+          .slice(0, -1)
+          .map((index) => (output.content[index] as { text: string }).text)
+          .join("");
+        const answer =
+          earlierText && finalText.startsWith(earlierText)
+            ? finalText.slice(earlierText.length)
+            : finalText;
+        if (lastText === -1) {
+          const index = startTextBlock();
+          (output.content[index] as { text: string }).text = finalText;
+          closeTextBlock();
+        } else if (openText === lastText) {
+          (output.content[lastText] as { text: string }).text = answer;
+          closeTextBlock();
+        } else if (
+          answer.length > 0 &&
+          answer !== (output.content[lastText] as { text: string }).text
+        ) {
+          // A thought closed the last reply, so appending keeps the turn's
+          // order: reasoning, the reply it produced, then the final answer.
+          const index = startTextBlock();
+          (output.content[index] as { text: string }).text = answer;
+          closeTextBlock();
+        }
 
         if (result.usage) {
           output.usage.input = result.usage.input;
