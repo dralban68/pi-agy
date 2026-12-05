@@ -8,6 +8,7 @@ for releases big enough to need them.
 ## Unreleased
 
 - A turn that reasons between steps keeps each thought above the reply it produced, instead of merging every thought into one block and every reply into another.
+- A tool-loop turn reports each step's own usage, so the context-window percentage and tokens per second stop counting the earlier steps again.
 
 ## 0.8.5
 
