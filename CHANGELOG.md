@@ -5,10 +5,10 @@ reasoning belong in the commit body. Group by release only; themed subsections a
 for releases big enough to need them.
 -->
 
-## Unreleased
+## 0.8.6
 
-- A turn that reasons between steps keeps each thought above the reply it produced, instead of merging every thought into one block and every reply into another.
-- A tool-loop turn reports each step's own usage, so the context-window percentage and tokens per second stop counting the earlier steps again.
+- A turn that reasons between steps keeps each thought above the reply it produced, instead of one block of thoughts and one of replies.
+- A tool-loop turn reports each step's own usage, so context-window percentage and tokens per second stop counting the earlier steps inside the last one.
 
 ## 0.8.5
 
