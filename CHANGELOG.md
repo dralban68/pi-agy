@@ -5,6 +5,10 @@ reasoning belong in the commit body. Group by release only; themed subsections a
 for releases big enough to need them.
 -->
 
+## Unreleased
+
+- A turn that reasons between steps keeps each thought above the reply it produced, instead of merging every thought into one block and every reply into another.
+
 ## 0.8.5
 
 - `/agy doctor` checks exact Antigravity IDs in your user `enabledModels`, suggests Pi syntax for known effort slugs, and skips the check when the live catalog is unavailable.

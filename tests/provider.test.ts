@@ -575,6 +575,255 @@ describe("provider streamSimple", () => {
     });
   });
 
+  it("keeps each step's thought above the reply it produced", async () => {
+    await withIsolatedAgentDir(async () => {
+      const factory = createRecordingFactory();
+      const streamSimple = createAgyStreamSimple(factory, {
+        entries: [...TEST_CATALOG],
+        runner: makeStaticRunner(async ({ callbacks }) => {
+          callbacks?.onThinking?.("plan");
+          callbacks?.onText?.("First, I check.");
+          callbacks?.onThinking?.("now answer");
+          callbacks?.onText?.("The answer is 42.");
+          return { text: "The answer is 42.", truncated: false, activity: [] };
+        }),
+      });
+      streamSimple({ id: "claude-sonnet-4-6" }, [userMessage("answer")], {});
+      await settleStream(factory);
+      assert.deepEqual(blockBoundaries(factory), [
+        "thinking_start:0",
+        "thinking_end:0",
+        "text_start:1",
+        "text_end:1",
+        "thinking_start:2",
+        "thinking_end:2",
+        "text_start:3",
+        "text_end:3",
+      ]);
+      assert.deepEqual(doneBlocks(factory), [
+        { type: "thinking", text: "plan" },
+        { type: "text", text: "First, I check." },
+        { type: "thinking", text: "now answer" },
+        { type: "text", text: "The answer is 42." },
+      ]);
+    });
+  });
+
+  it("leaves narration alone and gives the terminal answer only the last reply", async () => {
+    await withIsolatedAgentDir(async () => {
+      const factory = createRecordingFactory();
+      const streamSimple = createAgyStreamSimple(factory, {
+        entries: [...TEST_CATALOG],
+        runner: makeStaticRunner(async ({ callbacks }) => {
+          callbacks?.onText?.("First, I check. ");
+          callbacks?.onThinking?.("now answer");
+          callbacks?.onText?.("draft with 41");
+          return { text: "First, I check. The answer is 42.", truncated: false, activity: [] };
+        }),
+      });
+      streamSimple({ id: "claude-sonnet-4-6" }, [userMessage("answer")], {});
+      await settleStream(factory);
+      // The terminal response repeats the narration it was built from; it must
+      // correct the last reply instead of nesting a second copy of step one.
+      assert.deepEqual(doneBlocks(factory), [
+        { type: "text", text: "First, I check. " },
+        { type: "thinking", text: "now answer" },
+        { type: "text", text: "The answer is 42." },
+      ]);
+      assert.equal(factory.events.filter((event) => event.type === "text_start").length, 2);
+    });
+  });
+
+  it("does not duplicate a reply that a trailing thought closed", async () => {
+    await withIsolatedAgentDir(async () => {
+      const factory = createRecordingFactory();
+      const streamSimple = createAgyStreamSimple(factory, {
+        entries: [...TEST_CATALOG],
+        runner: makeStaticRunner(async ({ callbacks }) => {
+          callbacks?.onThinking?.("thought before");
+          callbacks?.onText?.("reply 1");
+          callbacks?.onThinking?.("thought after");
+          return { text: "reply 1", truncated: false, activity: [] };
+        }),
+      });
+      streamSimple({ id: "claude-sonnet-4-6" }, [userMessage("answer")], {});
+      await settleStream(factory);
+      assert.deepEqual(doneBlocks(factory), [
+        { type: "thinking", text: "thought before" },
+        { type: "text", text: "reply 1" },
+        { type: "thinking", text: "thought after" },
+      ]);
+    });
+  });
+
+  it("appends the terminal answer after a thought that followed the last reply", async () => {
+    await withIsolatedAgentDir(async () => {
+      const factory = createRecordingFactory();
+      const streamSimple = createAgyStreamSimple(factory, {
+        entries: [...TEST_CATALOG],
+        runner: makeStaticRunner(async ({ callbacks }) => {
+          callbacks?.onThinking?.("thought before");
+          callbacks?.onText?.("reply 1");
+          callbacks?.onThinking?.("thought after");
+          return { text: "reply 2", truncated: false, activity: [] };
+        }),
+      });
+      streamSimple({ id: "claude-sonnet-4-6" }, [userMessage("answer")], {});
+      await settleStream(factory);
+      assert.deepEqual(doneBlocks(factory), [
+        { type: "thinking", text: "thought before" },
+        { type: "text", text: "reply 1" },
+        { type: "thinking", text: "thought after" },
+        { type: "text", text: "reply 2" },
+      ]);
+      assert.deepEqual(blockBoundaries(factory).slice(-2), ["text_start:3", "text_end:3"]);
+    });
+  });
+
+  it("replaces the single streamed draft when the terminal answer corrects it", async () => {
+    await withIsolatedAgentDir(async () => {
+      const factory = createRecordingFactory();
+      const streamSimple = createAgyStreamSimple(factory, {
+        entries: [...TEST_CATALOG],
+        runner: makeStaticRunner(async ({ callbacks }) => {
+          callbacks?.onThinking?.("plan");
+          callbacks?.onText?.("draft answer");
+          return { text: "corrected answer", truncated: false, activity: [] };
+        }),
+      });
+      streamSimple({ id: "claude-sonnet-4-6" }, [userMessage("answer")], {});
+      await settleStream(factory);
+      assert.deepEqual(doneBlocks(factory), [
+        { type: "thinking", text: "plan" },
+        { type: "text", text: "corrected answer" },
+      ]);
+    });
+  });
+
+  it("delivers per-step blocks through the real pi-ai stream", async () => {
+    await withIsolatedAgentDir(async () => {
+      const { createAssistantMessageEventStream } = await import("@earendil-works/pi-ai");
+      const controller = new AbortController();
+      const streamSimple = createAgyStreamSimple(
+        {
+          createStream: () => {
+            const real = createAssistantMessageEventStream();
+            const push = (real.push as (event: unknown) => void).bind(real);
+            return Object.assign(real, { push: (event: Record<string, unknown>) => push(event) });
+          },
+          getSystemPrompt: () => "",
+        },
+        {
+          entries: [...TEST_CATALOG],
+          runner: makeStaticRunner(async ({ callbacks }) => {
+            callbacks?.onThinking?.("plan");
+            callbacks?.onText?.("First, I check.");
+            callbacks?.onThinking?.("now answer");
+            callbacks?.onText?.("The answer is 42.");
+            return { text: "The answer is 42.", truncated: false, activity: [] };
+          }),
+        },
+      );
+      const stream = streamSimple({ id: "gemini-3-8-flash" }, [userMessage("answer")], {
+        signal: controller.signal,
+      });
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const operation = (async () => {
+          const events: Array<{ type: string; contentIndex?: number }> = [];
+          for await (const event of stream as unknown as AsyncIterable<{ type: string; contentIndex?: number }>) {
+            events.push(event);
+          }
+          const result = await (stream as unknown as {
+            result(): Promise<{ content: Array<{ type: string; text?: string }> }>;
+          }).result();
+          return { events, result };
+        })();
+        const guard = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("timed out waiting for real provider stream")), 1_000);
+        });
+        const { events, result } = await Promise.race([operation, guard]);
+        const boundaries = events.flatMap((event) =>
+          event.type === "thinking_start" ||
+          event.type === "thinking_end" ||
+          event.type === "text_start" ||
+          event.type === "text_end"
+            ? [`${event.type}:${event.contentIndex}`]
+            : [],
+        );
+        assert.deepEqual(boundaries, [
+          "thinking_start:0",
+          "thinking_end:0",
+          "text_start:1",
+          "text_end:1",
+          "thinking_start:2",
+          "thinking_end:2",
+          "text_start:3",
+          "text_end:3",
+        ]);
+        assert.deepEqual(
+          result.content.map((block) => block.type),
+          ["thinking", "text", "thinking", "text"],
+        );
+        assert.equal(result.content[3].text, "The answer is 42.");
+      } catch (error) {
+        controller.abort();
+        throw error;
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    });
+  });
+
+  it("splits a real driver turn into per-step blocks and keeps the terminal answer", async () => {
+    // Records shaped like agy's own stream-json: reasoning and reply deltas
+    // arrive as separate step updates, and the terminal response repeats the
+    // narration the turn streamed before its answer.
+    const raw =
+      [
+        { event: "step_update", step_update: { step_type: "thinking", text_delta: "plan" } },
+        { event: "step_update", step_update: { step_type: "agent_response", text_delta: "First, I check. " } },
+        { event: "step_update", step_update: { step_type: "thinking", text_delta: "now answer" } },
+        { event: "step_update", step_update: { step_type: "agent_response", text_delta: "draft with 41" } },
+        {
+          event: "result",
+          result: {
+            status: "SUCCESS",
+            response: "First, I check. The answer is 42.",
+            conversation_id: "conv-steps",
+          },
+        },
+      ]
+        .map((record) => JSON.stringify(record))
+        .join("\n") + "\n";
+    await withFakeAgy(raw, async (bin) => {
+      const dir = await mkdtemp(path.join(os.tmpdir(), "pi-agy-per-step-"));
+      try {
+        const factory = createRecordingFactory();
+        const streamSimple = createAgyStreamSimple(factory, {
+          entries: [...TEST_CATALOG],
+          dir,
+          runner: getProviderRunner(dir),
+        });
+        streamSimple({ id: "gemini-3-8-flash" }, [userMessage("answer")], {});
+        await settleStream(factory);
+        assert.deepEqual(doneBlocks(factory), [
+          { type: "thinking", text: "plan" },
+          { type: "text", text: "First, I check. " },
+          { type: "thinking", text: "now answer" },
+          { type: "text", text: "The answer is 42." },
+        ]);
+        const done = factory.events.find((event) => event.type === "done") as unknown as {
+          message: { stopReason: string };
+        };
+        assert.equal(done.message.stopReason, "stop");
+        assert.ok((await readFakeAgyArgs(bin)).length >= 1);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+  });
+
   it("sends only the delta prompt on synced resumed conversations and falls back on rewind or prompt change", async () => {
     await withIsolatedAgentDir(async () => {
       let currentSystemPrompt = "Be helpful.";
@@ -943,6 +1192,31 @@ describe("provider terminal response reconciliation", () => {
     });
   });
 });
+
+/** Block lifecycle in stream order, so splits and merges are both visible. */
+function blockBoundaries(factory: { events: Array<Record<string, unknown>> }): string[] {
+  return factory.events.flatMap((event) =>
+    event.type === "thinking_start" ||
+    event.type === "thinking_end" ||
+    event.type === "text_start" ||
+    event.type === "text_end"
+      ? [`${event.type}:${String(event.contentIndex)}`]
+      : [],
+  );
+}
+
+/** Terminal content blocks reduced to their type and rendered text. */
+function doneBlocks(factory: {
+  events: Array<Record<string, unknown>>;
+}): Array<{ type: string; text: string | undefined }> {
+  const done = factory.events.find((event) => event.type === "done") as unknown as {
+    message: { content: Array<{ type: string; text?: string; thinking?: string }> };
+  };
+  return done.message.content.map((block) => ({
+    type: block.type,
+    text: block.type === "thinking" ? block.thinking : block.text,
+  }));
+}
 
 async function waitForStreamEnd(factory: { events: Array<Record<string, unknown>> }, start: number): Promise<void> {
   const deadline = Date.now() + 1_000;
