@@ -5,6 +5,12 @@ reasoning belong in the commit body. Group by release only; themed subsections a
 for releases big enough to need them.
 -->
 
+## Unreleased
+
+- A turn with an unusable Pi tool bridge runs on agy’s own file and shell tools and reports the degradation after the answer, instead of refusing the turn.
+- `/agy doctor` and `/agy bridge` name a bridge that is listening but cannot advertise its built-in tools, instead of showing an ambiguous empty count.
+- The provider prompt tells agy to fall back to its own tools and say that the bridge was unavailable when a listed bridged tool is missing.
+
 ## 0.10.0
 
 - With `skipPermissions` off, accept-edits delegation now applies explicit deny rules to agy’s native shell and file-write tools.

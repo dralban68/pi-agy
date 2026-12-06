@@ -222,6 +222,35 @@ describe("MCP bridge", () => {
     });
   });
 
+  it("degrades an unusable catalog to an empty listing instead of a JSON-RPC error", async () => {
+    await withIsolatedAgentDir(async () => {
+      const dir = await mkdtemp(path.join(os.tmpdir(), "pi-agy-mcp-dir-"));
+      const handle = await startBridge(dir);
+      const client = await connectClient(handle.url, await readToken(handle.configDir));
+      try {
+        // What an in-place update left behind: the bridge's bindings predate the
+        // module that defines the read-only names, so building the catalog throws.
+        (handle.setTools as unknown as (tools: unknown) => void)(undefined);
+        const listed = await client.listTools();
+        assert.deepEqual(listed.tools, []);
+        const health = handle.health();
+        assert.equal(health.ok, false);
+        assert.equal(health.toolCount, 0);
+        assert.match(health.error ?? "", /reading 'map'/);
+        assert.match(handle.describe().catalogError ?? "", /reading 'map'/);
+        // A tool call must stay a tool result, not a transport failure.
+        const call = (await client.callTool({ name: "read", arguments: {} })) as {
+          content: Array<{ text: string }>;
+          isError?: boolean;
+        };
+        assert.equal(call.isError, true);
+        assert.match(call.content[0].text, /Bridge tool failed/);
+      } finally {
+        await client.close();
+      }
+    });
+  });
+
   it("lists the built-in read-only tools and serves sessions", async () => {
     await withIsolatedAgentDir(async () => {
       const dir = await mkdtemp(path.join(os.tmpdir(), "pi-agy-mcp-dir-"));

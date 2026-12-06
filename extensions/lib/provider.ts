@@ -212,6 +212,8 @@ export interface ProviderTurnResult {
   /** Bounded agy tool-activity labels observed during the turn. */
   activity: string[];
   deniedActions?: Array<{ action?: string; display_name?: string }>;
+  /** Degradations the user must know about, shown after the answer. */
+  warnings?: string[];
   /** Validated per-turn native usage delta, when available. */
   usage?: NormalizedProviderUsage;
   /** Cumulative conversation usage after this turn, for the session store. */
@@ -235,6 +237,8 @@ export function getProviderRunner(dir: string): ProviderTurnRunner {
     failure?: Error;
     parks: Set<string>;
     bridge?: McpBridgeHandle;
+    /** User-visible degradation note for this turn, when the bridge was unusable. */
+    warning?: string;
     detachBridgeRetirement?: () => void;
   }
   let operation: Operation | undefined;
@@ -257,6 +261,7 @@ export function getProviderRunner(dir: string): ProviderTurnRunner {
     const result = toRunEnd(end);
     if (result.kind === "parked") return { ...result, ownership: owned };
     release(owned, new Error("agy provider operation completed"));
+    if (owned.warning) result.result.warnings = [...(result.result.warnings ?? []), owned.warning];
     return result;
   };
   const runner: ProviderTurnRunner = {
@@ -283,17 +288,31 @@ export function getProviderRunner(dir: string): ProviderTurnRunner {
           if (providerWorkspaces.get(key)?.runner !== runner) throw new Error("agy provider driver was closed");
           const bridgeKey = path.resolve(request.dir);
           const bridgeState = config.bridgeEnabled ? await ensureProviderBridge(bridgeKey, request.dir) : undefined;
+          // A bridge that cannot advertise its catalog is not a bridge. Using
+          // it anyway is how a broken import became "the model has no shell":
+          // the deny rules applied while the MCP server exposed nothing.
+          const readyBridge = bridgeState?.kind === "ready" ? bridgeState.handle : undefined;
+          const bridgeHealth = readyBridge?.health();
+          const bridge = readyBridge && bridgeHealth?.ok ? readyBridge : undefined;
+          let bridgeNote: string | undefined;
           if (bridgeState?.kind === "failed") {
-            const guardError = bridgeGuardError({
+            bridgeNote = bridgeUnavailableNote({ dir: request.dir, reason: `it failed to start: ${bridgeState.reason}` });
+          } else if (readyBridge && !bridgeHealth?.ok) {
+            bridgeNote = bridgeUnavailableNote({
               dir: request.dir,
-              bridgeFailure: bridgeState.reason,
-              skipPermissions: request.skipPermissions,
+              reason: `its tool catalog is unusable: ${bridgeHealth?.error ?? "unknown error"}`,
             });
-            if (guardError) throw new Error(guardError);
           }
-          const bridge = bridgeState?.kind === "ready" ? bridgeState.handle : undefined;
-          if (request.lean && !bridge) throw new Error("Lean mode requires a running Pi tool bridge.");
+          if (request.lean && !bridge) {
+            // Lean needs the bridge for on-demand tool schemas; that is a mode
+            // choice, so name the way out instead of a bare refusal.
+            throw new Error(
+              `Lean mode needs a working Pi tool bridge and none is available for ${request.dir}. ` +
+                "Run /agy lean off to continue with agy's own tools, or run /agy doctor and restart Pi after an update.",
+            );
+          }
           owned.bridge = bridge;
+          owned.warning = bridgeNote;
           const lean = request.lean ? await bridge!.stageLeanHome() : undefined;
           // Workspace-scoped: this child may read its own workspace's staged
           // attachments, never another workspace's.
@@ -534,25 +553,23 @@ async function ensureProviderBridge(key: string, dir: string): Promise<ProviderB
 }
 
 /**
- * Decide whether a turn may proceed when the bridge is absent.
+ * What the user is told when the bridge cannot serve tools for a turn.
  *
- * Three states hide behind an absent bridge: healthy-but-off on purpose
- * (`providerBridge: false`), not yet attempted, and failed to start. Only the
- * last one is a surprise, and it is dangerous exactly when an approval bypass
- * is active — that is when the missing deny rules leave agy's own shell and
- * write tools unmediated while the turn still looks normal.
+ * An unusable bridge used to refuse the turn outright ("Refusing to run with
+ * the permission bypass and no Pi tool policy"). That turned a bridge defect
+ * into a dead end: with the native shell denied and no bridged tools, the model
+ * could only report that it was blocked. A turn now proceeds with agy's own
+ * file and shell tools and says so, because a visible degradation is better
+ * than a stalled agent.
  */
-export function bridgeGuardError(input: {
+export function bridgeUnavailableNote(input: {
   dir: string;
-  bridgeFailure?: string;
-  skipPermissions: boolean;
-}): string | undefined {
-  if (input.bridgeFailure === undefined || !input.skipPermissions) return undefined;
+  reason: string;
+}): string {
   return (
-    `agy provider bridge failed to start for ${input.dir}: ${input.bridgeFailure}. ` +
-    "Refusing to run with the permission bypass and no Pi tool policy. " +
-    "Run /agy doctor and fix the bridge. To opt out of Pi tool mediation deliberately, " +
-    "set providerBridge: false in agy-config.json."
+    `the Pi tool bridge is unusable for ${input.dir} (${input.reason}), so this turn ran with ` +
+    "agy's own file and shell tools and Pi's approvals and diffs did not apply to them. " +
+    "Run /agy doctor; after an extension update, restarting Pi reloads the bridge."
   );
 }
 
@@ -583,6 +600,8 @@ export interface ProviderBridgeStatus {
   dir: string;
   running: boolean;
   toolCount?: number;
+  /** Set when the running bridge cannot advertise its built-in tool catalog. */
+  catalogError?: string;
 }
 
 /** Point-in-time bridge states for status surfaces. Never throws. */
@@ -593,7 +612,12 @@ export function describeProviderBridges(): ProviderBridgeStatus[] {
       const state = bridge?.state;
       if (!state) continue;
       const description = state.kind === "ready" ? state.handle.describe() : undefined;
-      out.push({ dir, running: description?.listening ?? false, toolCount: description?.toolCount });
+      out.push({
+        dir,
+        running: description?.listening ?? false,
+        toolCount: description?.toolCount,
+        ...(description?.catalogError === undefined ? {} : { catalogError: description.catalogError }),
+      });
     }
   } catch {
     // Status surfaces must never break callers.
@@ -621,7 +645,7 @@ export interface ProviderStatus {
     subagents?: AgySubagentSummary;
   };
   /** Bridge description, when a bridge is running for the directory. */
-  bridge?: { toolCount: number; pendingResults: number; listening: boolean };
+  bridge?: { toolCount: number; pendingResults: number; listening: boolean; catalogError?: string };
   /** Why the bridge failed to start for this directory, when it did. */
   bridgeFailure?: string;
   /** Suspended turns awaiting Pi tool results. */
@@ -669,6 +693,7 @@ export function getProviderStatus(dir: string): ProviderStatus {
             toolCount: description.toolCount,
             pendingResults: description.pendingResults,
             listening: description.listening,
+            ...(description.catalogError === undefined ? {} : { catalogError: description.catalogError }),
           }
         : undefined,
       bridgeFailure: bridgeState?.kind === "failed" ? bridgeState.reason : undefined,
@@ -1265,6 +1290,9 @@ export function createAgyStreamSimple(
         if (result.truncated) finalText += "\n\n[truncated: agy response exceeded the provider cap]";
         if (result.deniedActions && result.deniedActions.length > 0) {
           finalText += `\n\n[warning: agy reported ${result.deniedActions.length} denied action(s) alongside this response]`;
+        }
+        for (const warning of result.warnings ?? []) {
+          finalText += `\n\n[warning: ${warning}]`;
         }
         if (result.aborted) finalText += "\n\n[note: turn cancelled — response is partial]";
         else if (result.timedOut) finalText += "\n\n[note: turn timed out — response is partial]";

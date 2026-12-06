@@ -8,7 +8,7 @@ import { withTimingFakeAgy, awaitNativeTurn, awaitWithWatchdog, nativeSetTimeout
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import {
-  bridgeGuardError,
+  bridgeUnavailableNote,
   describeProviderBridges,
   getProviderDriver,
   getProviderStatus,
@@ -119,30 +119,17 @@ function userMessage(text: string): ProviderTranscriptMessage {
   return { role: "user", content: text };
 }
 
-describe("bridge guard", () => {
-  it("refuses a turn whose bridge failed while the bypass is active", () => {
-    const error = bridgeGuardError({
+describe("bridge degradation", () => {
+  it("tells the user the turn ran natively, how to inspect it, and how to recover", () => {
+    const note = bridgeUnavailableNote({
       dir: "/repo",
-      bridgeFailure: "EADDRINUSE",
-      skipPermissions: true,
+      reason: "its tool catalog is unusable: Cannot read properties of undefined",
     });
-    assert.match(error ?? "", /bridge failed to start for \/repo: EADDRINUSE/);
-    assert.match(error ?? "", /Run \/agy doctor/);
-    assert.match(error ?? "", /providerBridge: false/);
-  });
-
-  it("allows a plain turn when approvals are interactive", () => {
-    assert.equal(
-      bridgeGuardError({ dir: "/repo", bridgeFailure: "EADDRINUSE", skipPermissions: false }),
-      undefined,
-    );
-  });
-
-  it("treats a deliberately disabled bridge as no failure", () => {
-    assert.equal(
-      bridgeGuardError({ dir: "/repo", bridgeFailure: undefined, skipPermissions: true }),
-      undefined,
-    );
+    assert.match(note, /the Pi tool bridge is unusable for \/repo/);
+    assert.match(note, /its tool catalog is unusable/);
+    assert.match(note, /agy's own file and shell tools/);
+    assert.match(note, /\/agy doctor/);
+    assert.match(note, /restarting Pi/);
   });
 });
 
@@ -2520,7 +2507,7 @@ describe("provider default runner", () => {
     });
   });
 
-  it("refuses an approval-bypassed launch if bridge startup returns no handle", async (t) => {
+  it("runs natively with a visible warning when bridge startup returns no handle", async (t) => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "pi-agy-bridge-start-failure-"));
     t.after(() => rm(dir, { recursive: true, force: true }));
     const raw = JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "fixture" } }) + "\n";
@@ -2541,16 +2528,25 @@ describe("provider default runner", () => {
         bridgedTools: [],
       };
       const runner = getProviderRunner(dir);
-      await assert.rejects(runner.run(request), /Refusing to run with the permission bypass/);
-      assert.deepEqual(await readFakeAgyArgs(bin), []);
+      // A broken bridge must not become a dead end: the turn runs, says so, and
+      // deliberately leaves the deny policy out so agy's own tools work.
+      const degraded = await expectRunResult(runner.run(request));
+      assert.equal(degraded.text, "fixture");
+      assert.match(degraded.warnings?.join("\n") ?? "", /Pi tool bridge is unusable/);
       assert.ok(getProviderStatus(dir).bridgeFailure);
+      const [degradedLaunch] = await readFakeAgyArgs(bin);
+      assert.ok(!degradedLaunch.includes("--settings"), "a degraded turn must not deny agy's own tools");
+      assert.ok(degradedLaunch.includes("--dangerously-skip-permissions"));
 
       await rm(bridgeRoot);
       await resetProviderBridges();
       assert.equal(getProviderStatus(dir).bridgeFailure, undefined);
-      assert.equal((await expectRunResult(runner.run(request))).text, "fixture");
-      const [launch] = await readFakeAgyArgs(bin);
-      assert.ok(launch.includes("--settings"), "retry must launch with the Pi tool policy");
+      const recovered = await expectRunResult(runner.run(request));
+      assert.equal(recovered.text, "fixture");
+      assert.equal(recovered.warnings, undefined);
+      const launches = await readFakeAgyArgs(bin);
+      const recoveredLaunch = launches[launches.length - 1];
+      assert.ok(recoveredLaunch.includes("--settings"), "retry must launch with the Pi tool policy");
     });
   });
 

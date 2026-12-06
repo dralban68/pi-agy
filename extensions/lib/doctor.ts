@@ -424,7 +424,9 @@ async function providerCheck(cwd: string, signal?: AbortSignal): Promise<AgyDoct
       : status.bridgeFailure
       ? `bridge failed: ${status.bridgeFailure}`
       : status.bridge?.listening
-        ? `bridge listening (${status.bridge.toolCount} tools${status.bridge.pendingResults ? `, ${status.bridge.pendingResults} pending` : ""})`
+        ? status.bridge.catalogError
+          ? `bridge listening but unusable (${status.bridge.toolCount} tools): ${status.bridge.catalogError}`
+          : `bridge listening (${status.bridge.toolCount} tools${status.bridge.pendingResults ? `, ${status.bridge.pendingResults} pending` : ""})`
         : status.bridge
           ? "bridge started, listener unavailable"
           : "bridge configured, not started");

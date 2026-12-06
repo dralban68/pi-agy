@@ -430,6 +430,7 @@ export function renderProviderPrompt(
     lines.push(
       `Pi tool bridge (pi-agy-tools MCP server): ${options.bridgedToolNames.join(", ")}.`,
       "Prefer these pi-agy-tools MCP tools over built-in workspace file/shell tools so Pi can render native tool cards, run approval gates, and track touched files.",
+      "If one of them is missing from your toolset, use agy's own built-in tools for that step instead of stopping, and say that the bridge was unavailable.",
       "",
     );
   } else if (options?.bridgeEnabled) {

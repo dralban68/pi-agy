@@ -103,12 +103,20 @@ export async function showBridge(ctx: ExtensionCommandContext, arg?: string): Pr
         ? "Provider bridge: unknown (invalid config — see /agy doctor)"
         : `Provider bridge: ${bridgePolicy === "enabled" ? "on" : "off"} (agy-config.json)`,
       running.length > 0
-        ? `running servers (${running.length}):\n${running.map((bridge) => `- ${bridge.dir} · ${bridge.toolCount ?? 0} tools`).join("\n")}`
+        ? `running servers (${running.length}):\n${running
+            .map(
+              (bridge) =>
+                `- ${bridge.dir} · ${bridge.toolCount ?? 0} tools${bridge.catalogError ? ` · unusable: ${bridge.catalogError}` : ""}`,
+            )
+            .join("\n")}`
         : bridgePolicy === "enabled"
           ? "no bridge servers running (one starts on the next provider turn)"
           : "no bridge servers running",
     ];
-    ctx.ui.notify(lines.join("\n"), bridgePolicy === "invalid" ? "warning" : "info");
+    ctx.ui.notify(
+      lines.join("\n"),
+      bridgePolicy === "invalid" || running.some((bridge) => bridge.catalogError) ? "warning" : "info",
+    );
   } catch (error) {
     if (ctx.signal?.aborted) ctx.ui.notify("agy: bridge check cancelled", "info");
     else {

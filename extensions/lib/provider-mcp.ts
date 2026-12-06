@@ -69,6 +69,16 @@ export const MAX_BRIDGED_RESULT_CHARS = 64_000;
 function boundedResultText(text: string): string {
   return truncate(text, MAX_BRIDGED_RESULT_CHARS);
 }
+/** What the bridge can actually advertise, as agy would see it. */
+export interface McpBridgeHealth {
+  /** True when every built-in bridge tool is in the advertised catalog. */
+  ok: boolean;
+  /** Advertised tool count: bridged Pi tools plus built-ins. */
+  toolCount: number;
+  /** Why the catalog is unusable; absent when `ok`. */
+  error?: string;
+}
+
 export interface McpBridgeHandle {
   /** Directory to pass as extra agy `--add-dir`. */
   configDir: string;
@@ -89,8 +99,17 @@ export interface McpBridgeHandle {
   discardParks: (callIds: Iterable<string>) => void;
   /** Close sessions idle past `sessionIdleMs`; also runs on a timer unless `idleSweep: "manual"`. */
   reapIdleSessions: () => Promise<void>;
+  /**
+   * Whether this bridge can actually advertise its built-in tools.
+   *
+   * Detection, not policy: `toolCount` is built from the same catalog the MCP
+   * server sends agy, so a broken catalog (for example an in-place update that
+   * left a lazily imported module bound to a stale `provider-tools`) reports
+   * `ok: false` with the underlying error instead of silently exposing nothing.
+   */
+  health: () => McpBridgeHealth;
   /** Point-in-time description for status surfaces. */
-  describe: () => { configDir: string; url: string; toolCount: number; pendingResults: number; waitingPolls: number; listening: boolean };
+  describe: () => { configDir: string; url: string; toolCount: number; catalogError?: string; pendingResults: number; waitingPolls: number; listening: boolean };
 }
 
 export interface BridgePark {
@@ -154,14 +173,20 @@ export async function startMcpBridge(
   const pendingSessions = new Set<BridgeSession>();
   const parkOwners = new Map<string, BridgeSession>();
 
-  const createMcpServer = (session: BridgeSession): McpServer => {
-    const mcp = new McpServer(
-      { name: "pi-agy-bridge", version: "1" },
-      { capabilities: { tools: {} } },
-    );
-
-    mcp.setToolListHandler(() => ({
-      tools: [
+  /**
+   * The exact tool list agy would receive, built defensively.
+   *
+   * The pieces come from separate modules, and a lazily imported bridge can
+   * bind against a module instance older than the one on disk (an in-place
+   * package update does this). When such a binding is `undefined`, `.map`/`.find`
+   * threw inside the MCP handler, so agy got a JSON-RPC -32603 for `tools/list`
+   * and no tools at all. Returning an empty catalog plus the error lets the
+   * provider see that the bridge is unusable and degrade to agy's own tools,
+   * instead of leaving the model with neither.
+   */
+  const advertisedTools = (): { tools: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>; error?: string } => {
+    try {
+      const tools = [
         ...(leanDiscovery ? [{
           name: LEAN_TOOL_INFO_NAME,
           description: "Return the exact argument schema for one active Pi tool by its MCP name. Does not execute the tool.",
@@ -185,8 +210,32 @@ export async function startMcpBridge(
             required: ["callId"],
           },
         },
-      ],
-    }));
+      ];
+      const names = new Set(tools.map((tool) => tool.name));
+      const missing = [...BUILTIN_BRIDGE_TOOL_NAMES].filter((name) => !names.has(name));
+      return missing.length === 0
+        ? { tools }
+        : { tools, error: `bridge catalog is missing ${missing.join(", ")}` };
+    } catch (error) {
+      return { tools: [], error: error instanceof Error ? error.message : String(error) };
+    }
+  };
+  const health = (): McpBridgeHealth => {
+    const catalog = advertisedTools();
+    return {
+      ok: catalog.error === undefined,
+      toolCount: catalog.tools.length,
+      ...(catalog.error === undefined ? {} : { error: catalog.error }),
+    };
+  };
+
+  const createMcpServer = (session: BridgeSession): McpServer => {
+    const mcp = new McpServer(
+      { name: "pi-agy-bridge", version: "1" },
+      { capabilities: { tools: {} } },
+    );
+
+    mcp.setToolListHandler(() => ({ tools: advertisedTools().tools }));
 
   mcp.setToolCallHandler(async (request, signal) => {
     try {
@@ -583,10 +632,12 @@ export async function startMcpBridge(
         for (const record of escalations.values()) {
           if (record.wakePoll) waitingPolls += 1;
         }
+        const catalog = advertisedTools();
         return {
           configDir,
           url: `http://127.0.0.1:${port}${BRIDGE_MCP_PATH}`,
-          toolCount: bridgedTools.length + BUILTIN_BRIDGE_TOOL_NAMES.size + Number(leanDiscovery),
+          toolCount: catalog.tools.length,
+          ...(catalog.error === undefined ? {} : { catalogError: catalog.error }),
           pendingResults: escalations.size,
           waitingPolls,
           listening: http.listening,
@@ -596,6 +647,7 @@ export async function startMcpBridge(
         bridgedTools = tools;
         leanDiscovery = options?.lean === true;
       },
+      health,
       setParkHandler: (handler: BridgeParkHandler | undefined) => {
         parkHandler = handler;
       },
