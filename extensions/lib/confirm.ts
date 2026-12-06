@@ -15,6 +15,7 @@ export interface AcceptEditsConfirmInput {
   agent?: string;
   cwd: string;
   prompt: string;
+  jsonSchema?: string;
   contextMode: string;
   contextText?: string;
   /** Pre-run workspace dirt, or null when the check was skipped or failed. */
@@ -78,7 +79,7 @@ export function buildAcceptEditsConfirm(input: AcceptEditsConfirmInput): {
   title: string;
   body: string;
 } {
-  const { modelLabel, agent, cwd, prompt, contextMode, contextText, dirt, verify } = input;
+  const { modelLabel, agent, cwd, prompt, jsonSchema, contextMode, contextText, dirt, verify } = input;
   const dirtLine = dirt ? `\nworkspace: ${dirt}` : "";
   const agentLine = agent ? `\nagent: ${agent}` : "";
   const verifyLine = verify ? `\nverify: ${verify.command} (${verify.definedIn})` : "";
@@ -96,9 +97,10 @@ export function buildAcceptEditsConfirm(input: AcceptEditsConfirmInput): {
     ? ` — including \`${verify.command}\`, defined in ${verify.definedIn}`
     : "";
   const excerpt = prompt.slice(0, 200) + (prompt.length > 200 ? "…" : "");
+  const schemaLine = jsonSchema ? `\noutput schema: ${jsonSchema.slice(0, 200)}${jsonSchema.length > 200 ? "…" : ""}` : "";
   return {
     title: "Run agy (accept-edits)?",
-    body: `model: ${modelLabel}${agentLine}\ndir: ${cwd}${dirtLine}${verifyLine}${contextLine}\n\ntask: ${excerpt}\n\nThis grants agy permission to modify files and run commands${verifyClause}.${warning}`,
+    body: `model: ${modelLabel}${agentLine}\ndir: ${cwd}${dirtLine}${verifyLine}${contextLine}\n\ntask: ${excerpt}${schemaLine}\n\nThis grants agy permission to modify files and run commands${verifyClause}.${warning}`,
   };
 }
 

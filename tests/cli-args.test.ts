@@ -324,6 +324,37 @@ describe("buildAgyArgs", () => {
       skipPermissions: false,
     });
     assert.ok(!args.includes("--dangerously-skip-permissions"));
+    // Print mode proceeds with or without the bypass (agy reports
+    // `permission_mode: always-proceed`), so the deny rules are the real
+    // restriction. Without them `skipPermissions: false` changed nothing.
+    const settings = args[args.indexOf("--settings") + 1];
+    assert.ok(settings, "a no-bypass run must carry session deny rules");
+    assert.deepEqual(JSON.parse(settings), {
+      permissions: { deny: ["command(*)", "write_file(*)"] },
+    });
+  });
+
+  it("keeps the session settings off when the bypass covers the run", () => {
+    const bypassed = buildAgyArgs({
+      prompt: "t",
+      dir: "/tmp",
+      timeout_ms: 60_000,
+    });
+    assert.ok(bypassed.includes("--dangerously-skip-permissions"));
+    assert.ok(!bypassed.includes("--settings"));
+  });
+
+  it("leaves modes that already restrict writes alone", () => {
+    for (const mode of ["plan", "sandbox"] as const) {
+      const args = buildAgyArgs({
+        prompt: "t",
+        dir: "/tmp",
+        timeout_ms: 60_000,
+        mode,
+        skipPermissions: false,
+      });
+      assert.ok(!args.includes("--settings"), `${mode} needs no extra deny rules`);
+    }
   });
 });
 

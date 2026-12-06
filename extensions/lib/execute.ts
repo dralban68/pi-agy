@@ -1,3 +1,6 @@
+import { isAgyCommandPrompt } from "./args.js";
+import { buildAgyDenySettings, readAgyUserPermissions } from "./permissions.js";
+import { normalizeAgyOutputSchema, readAgyStructuredOutput } from "./structured-output.js";
 import { validateModelSelector, type AgyModelSelector } from "./model-selection.js";
 import type { AgyModelId } from "./provider-models.js";
 import { stat } from "node:fs/promises";
@@ -56,6 +59,7 @@ export type AgyExecutionOptions = AgyModelSelector & {
   continue?: boolean;
   new_session?: boolean;
   stream?: boolean;
+  json_schema?: string;
   context?: AgyContextMode;
   /** Pre-serialized bounded Pi context; supplied only when context is not none. */
   context_text?: string;
@@ -83,6 +87,8 @@ export interface AgyExecutionDetails {
   /** Model-specific quota information refreshed before the run, when supported. */
   quota?: AgyUsageSnapshot;
   quota_status?: "available" | "unknown";
+  structured_output?: unknown;
+  structured_output_error?: string;
 }
 
 export interface AgyExecutionResult {
@@ -119,6 +125,11 @@ export async function executeAgyTask(
     const autoModelSelection =
       !options.model_id && !selectedModel && !config.defaultModel && !config.defaultModelCommand;
     const skipPermissions = config.skipPermissions !== false;
+    // agy replaces the whole `permissions` block when the session document
+    // carries one, so the user's own rules travel with ours.
+    const sessionSettings = options.mode === "accept-edits" && !skipPermissions
+      ? buildAgyDenySettings(readAgyUserPermissions())
+      : undefined;
 
     return await withDirLock(
       options.dir,
@@ -237,6 +248,8 @@ export async function executeAgyTask(
               continue: selection.kind === "latest" && selection.source === "cli",
               stream: options.stream ?? true,
               skipPermissions,
+              session_settings: sessionSettings,
+              json_schema: options.json_schema,
             },
             abortSignal,
             trackProgress,
@@ -262,7 +275,12 @@ export async function executeAgyTask(
           }
         }
 
-        let text = run.response;
+        const structured = options.json_schema === undefined
+          ? undefined
+          : readAgyStructuredOutput(run.structured_output);
+        let text = structured?.structured_output_error
+          ? `Structured output unavailable: ${structured.structured_output_error}. The raw reply follows.\n\n${run.response}`
+          : run.response;
         if (run.denied_actions?.length) {
           text = `${text}\n\n## agy denied actions\n${summarizeAgyDeniedActions(run.denied_actions)}`;
         }
@@ -314,6 +332,7 @@ export async function executeAgyTask(
             context_chars: options.context_text?.length ?? 0,
             quota,
             quota_status: quotaStatus,
+            ...structured,
           },
         };
       },
@@ -365,6 +384,10 @@ export function validateAgyExecutionOptions(options: AgyExecutionOptions): void 
     throw new Error("agy timeout_ms must be a positive finite number");
   }
   normalizeConversationSelection(options);
+  if (options.json_schema !== undefined) {
+    normalizeAgyOutputSchema(options.json_schema);
+    if (isAgyCommandPrompt(options.prompt)) throw new Error("agy json_schema is for tasks, not agy slash commands");
+  }
 }
 
 function remainingBudget(startedAt: number, timeoutMs: number): number {

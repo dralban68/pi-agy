@@ -7,6 +7,8 @@ For current setup and behavior, start with the [project README](../README.md). F
 | Area | Start here |
 | --- | --- |
 | Lean provider | [Stream-JSON probe, cold resume, and tool discovery](evidence/024-stream-json-lean-probe.md) |
+| Protocol drift | [Replayed corpus and CLI flag inventory](evidence/025-protocol-corpus.md) |
+| Structured delegation | [Live output and failure probes](evidence/026-structured-delegation.md) |
 | Setup and sign-in | [Setup and ACP sign-in relay](021-setup-and-signin-relay.md) |
 | Prompt caching | [Stable workspace paths and transcript continuity](020-prompt-cache-continuity.md) |
 | Provider lifecycle | [State ownership fixes](evidence/015-provider-state-fixes.md) and [MCP session lifecycle](evidence/004-bridge-sessions-review.md) |

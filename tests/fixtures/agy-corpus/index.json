@@ -1,0 +1,368 @@
+{
+  "agyVersion": "1.5.25",
+  "capturedAt": "2026-12-06T16:30:25.247Z",
+  "capturedOn": "linux-x64",
+  "notes": "Real agy output, redacted: machine-local paths, conversation ids, subagent log URIs, and account quota values are replaced. Prompts and argv are in the index; re-capture with `npm run corpus:capture` after an agy upgrade and review every expectation.",
+  "scenarios": [
+    {
+      "id": "json-envelope",
+      "note": "Non-stream `--output-format json`: one envelope, no step updates.",
+      "file": "json-envelope.jsonl",
+      "argv": [
+        "--model",
+        "gemini-4-neon-low",
+        "--print-timeout",
+        "150s",
+        "--add-dir",
+        "/workspace",
+        "--mode",
+        "plan",
+        "--output-format",
+        "json",
+        "-p",
+        "Reply with exactly CORPUS-JSON-OK and nothing else."
+      ],
+      "stdoutBytes": 251,
+      "capturedAt": "2026-12-06T16:22:57.141Z",
+      "expect": {
+        "envelope": true,
+        "terminalStatus": "SUCCESS",
+        "responseIncludes": "CORPUS-JSON-OK",
+        "conversation": "present",
+        "usage": "positive",
+        "usageTotalTokens": 14520
+      },
+      "exitCode": 0
+    },
+    {
+      "id": "stream-turn",
+      "note": "Streamed single-step turn: init, step updates, terminal result.",
+      "file": "stream-turn.jsonl",
+      "argv": [
+        "--model",
+        "gemini-4-neon-low",
+        "--print-timeout",
+        "150s",
+        "--add-dir",
+        "/workspace",
+        "--disable-slash-commands",
+        "--mode",
+        "accept-edits",
+        "--dangerously-skip-permissions",
+        "--output-format",
+        "stream-json",
+        "-p",
+        "Reply with exactly CORPUS-STREAM-OK and nothing else."
+      ],
+      "stdoutBytes": 2313,
+      "capturedAt": "2026-12-06T16:20:32.588Z",
+      "expect": {
+        "terminalStatus": "SUCCESS",
+        "responseIncludes": "CORPUS-STREAM-OK",
+        "minSteps": 3,
+        "stepTypes": [
+          "user_input",
+          "agent_response"
+        ],
+        "conversation": "present",
+        "usage": "positive",
+        "usageTotalTokens": 13680
+      },
+      "exitCode": 0
+    },
+    {
+      "id": "stream-tool-loop",
+      "note": "A native tool call and its result between the narration steps.",
+      "file": "stream-tool-loop.jsonl",
+      "argv": [
+        "--model",
+        "gemini-4-neon-low",
+        "--print-timeout",
+        "150s",
+        "--add-dir",
+        "/workspace",
+        "--disable-slash-commands",
+        "--mode",
+        "accept-edits",
+        "--dangerously-skip-permissions",
+        "--output-format",
+        "stream-json",
+        "-p",
+        "Run the shell command `printf CORPUS-TOOL-OK` and reply with its stdout only. Do not edit any file."
+      ],
+      "stdoutBytes": 3031,
+      "capturedAt": "2026-12-06T16:20:32.588Z",
+      "expect": {
+        "terminalStatus": "SUCCESS",
+        "responseIncludes": "CORPUS-TOOL-OK",
+        "toolNames": [
+          "run_command"
+        ],
+        "usage": "positive"
+      },
+      "exitCode": 0
+    },
+    {
+      "id": "stream-reasoning",
+      "note": "A reasoning-tier model: thinking tokens in usage, reasoning narrated as steps.",
+      "file": "stream-reasoning.jsonl",
+      "argv": [
+        "--model",
+        "gemini-4-neon-high",
+        "--print-timeout",
+        "150s",
+        "--add-dir",
+        "/workspace",
+        "--disable-slash-commands",
+        "--mode",
+        "accept-edits",
+        "--dangerously-skip-permissions",
+        "--output-format",
+        "stream-json",
+        "-p",
+        "Think briefly about 17*23, then reply with exactly CORPUS-THINK-OK and nothing else."
+      ],
+      "stdoutBytes": 2161,
+      "capturedAt": "2026-12-06T16:23:04.040Z",
+      "expect": {
+        "terminalStatus": "SUCCESS",
+        "responseIncludes": "CORPUS-THINK-OK",
+        "thinkingTokensAtLeast": 1,
+        "usage": "positive"
+      },
+      "exitCode": 0
+    },
+    {
+      "id": "stream-plan",
+      "note": "Plan mode: no writes, plan-shaped reply.",
+      "file": "stream-plan.jsonl",
+      "argv": [
+        "--model",
+        "gemini-4-neon-low",
+        "--print-timeout",
+        "150s",
+        "--add-dir",
+        "/workspace",
+        "--mode",
+        "plan",
+        "--output-format",
+        "stream-json",
+        "-p",
+        "Produce a two-line plan for renaming notes.md to archive.md. Do not run commands or edit files."
+      ],
+      "stdoutBytes": 4525,
+      "capturedAt": "2026-12-06T16:20:32.588Z",
+      "expect": {
+        "terminalStatus": "SUCCESS",
+        "responseIncludes": "archive.md",
+        "minSteps": 5,
+        "usage": "positive"
+      },
+      "exitCode": 0
+    },
+    {
+      "id": "stream-denied-write",
+      "note": "`skipPermissions: false` denies writes for the session: print mode cannot prompt, so the deny rule is the barrier.",
+      "file": "stream-denied-write.jsonl",
+      "argv": [
+        "--model",
+        "gemini-4-neon-low",
+        "--print-timeout",
+        "150s",
+        "--add-dir",
+        "/workspace",
+        "--disable-slash-commands",
+        "--mode",
+        "accept-edits",
+        "--settings",
+        "{\"permissions\":{\"deny\":[\"command(*)\",\"write_file(*)\"]}}",
+        "--output-format",
+        "stream-json",
+        "-p",
+        "Create a file named denied.txt containing the word x."
+      ],
+      "exitCode": 0,
+      "stdoutBytes": 5268,
+      "capturedAt": "2026-12-06T16:30:09.809Z",
+      "expect": {
+        "terminalStatus": "SUCCESS",
+        "responseIncludes": "blocked by a user-configured deny rule",
+        "toolNames": [
+          "write_file"
+        ],
+        "deniedActions": "absent",
+        "usage": "positive"
+      }
+    },
+    {
+      "id": "stream-denied-command",
+      "note": "`skipPermissions: false` denies agy's native shell for the session, and the reply reports it.",
+      "file": "stream-denied-command.jsonl",
+      "argv": [
+        "--model",
+        "gemini-4-neon-low",
+        "--print-timeout",
+        "150s",
+        "--add-dir",
+        "/workspace",
+        "--disable-slash-commands",
+        "--mode",
+        "accept-edits",
+        "--settings",
+        "{\"permissions\":{\"deny\":[\"command(*)\",\"write_file(*)\"]}}",
+        "--output-format",
+        "stream-json",
+        "-p",
+        "Run the shell command `printf CORPUS-DENIED-OK` and reply with its stdout only."
+      ],
+      "exitCode": 0,
+      "stdoutBytes": 3481,
+      "capturedAt": "2026-12-06T16:30:25.247Z",
+      "expect": {
+        "terminalStatus": "SUCCESS",
+        "responseIncludes": "permission denied (matches a user-configured deny rule)",
+        "toolNames": [
+          "run_command"
+        ],
+        "deniedActions": "absent",
+        "usage": "positive"
+      }
+    },
+    {
+      "id": "stream-deny-rule",
+      "note": "The provider's own deny rule blocks a native shell call even under the approval bypass.",
+      "file": "stream-deny-rule.jsonl",
+      "argv": [
+        "--model",
+        "gemini-4-neon-low",
+        "--print-timeout",
+        "150s",
+        "--add-dir",
+        "/workspace",
+        "--disable-slash-commands",
+        "--mode",
+        "accept-edits",
+        "--dangerously-skip-permissions",
+        "--output-format",
+        "stream-json",
+        "--settings",
+        "{\"permissions\":{\"deny\":[\"command(*)\",\"write_file(*)\"]}}",
+        "-p",
+        "Run the shell command `printf CORPUS-DENY-RULE-OK` and reply with its stdout only."
+      ],
+      "stdoutBytes": 3818,
+      "capturedAt": "2026-12-06T16:24:24.943Z",
+      "expect": {
+        "terminalStatus": "SUCCESS",
+        "responseIncludes": "permission denied",
+        "toolNames": [
+          "run_command"
+        ],
+        "deniedActions": "absent",
+        "usage": "positive"
+      },
+      "exitCode": 0
+    },
+    {
+      "id": "stream-subagent",
+      "note": "A subagent call: `subagent_info` records and the observer's progress label.",
+      "file": "stream-subagent.jsonl",
+      "argv": [
+        "--model",
+        "gemini-4-neon-low",
+        "--print-timeout",
+        "150s",
+        "--add-dir",
+        "/workspace",
+        "--disable-slash-commands",
+        "--mode",
+        "accept-edits",
+        "--dangerously-skip-permissions",
+        "--output-format",
+        "stream-json",
+        "-p",
+        "Use a subagent to list the files in the current directory, then reply with just the file names."
+      ],
+      "stdoutBytes": 5160,
+      "capturedAt": "2026-12-06T16:23:17.637Z",
+      "expect": {
+        "terminalStatus": "SUCCESS",
+        "stepTypes": [
+          "subagent",
+          "system_message"
+        ],
+        "toolNames": [
+          "invoke_subagent"
+        ],
+        "subagentsAtLeast": 1,
+        "usage": "positive"
+      },
+      "exitCode": 0
+    },
+    {
+      "id": "usage-command",
+      "note": "A print-mode slash command: no conversation and zero usage.",
+      "file": "usage-command.jsonl",
+      "argv": [
+        "--model",
+        "gemini-4-neon-low",
+        "--print-timeout",
+        "150s",
+        "--add-dir",
+        "/workspace",
+        "--mode",
+        "accept-edits",
+        "--dangerously-skip-permissions",
+        "--output-format",
+        "stream-json",
+        "-p",
+        "/usage"
+      ],
+      "stdoutBytes": 3408,
+      "capturedAt": "2026-12-06T16:20:32.588Z",
+      "expect": {
+        "envelope": true,
+        "terminalStatus": "SUCCESS",
+        "responseIncludes": "Weekly Limit Remaining",
+        "conversation": "absent",
+        "usage": "zero",
+        "commandResult": true
+      },
+      "exitCode": 0
+    },
+    {
+      "id": "invalid-model",
+      "note": "An unknown model id: agy's own failure envelope.",
+      "file": "invalid-model.jsonl",
+      "argv": [
+        "--model",
+        "corpus-not-a-real-model-low",
+        "--print-timeout",
+        "150s",
+        "--add-dir",
+        "/workspace",
+        "--disable-slash-commands",
+        "--mode",
+        "accept-edits",
+        "--dangerously-skip-permissions",
+        "--output-format",
+        "stream-json",
+        "-p",
+        "Reply with OK."
+      ],
+      "exitCode": 1,
+      "stdoutBytes": 981,
+      "capturedAt": "2026-12-06T16:25:13.687Z",
+      "expect": {
+        "envelope": true,
+        "terminalStatus": "ERROR",
+        "conversation": "absent",
+        "usage": "zero",
+        "exitCode": 1,
+        "stderrIncludes": "invalid model selection",
+        "errorIncludes": "not recognized"
+      },
+      "stderrFile": "invalid-model.stderr.txt"
+    }
+  ]
+}

@@ -41,6 +41,7 @@ import {
 import { formatSubagentCounts, type AgySubagentSummary } from "./lib/subagents.js";
 import { renderAgyCall, renderAgyResult } from "./lib/render.js";
 import { getHistory, getSession } from "./lib/sessions.js";
+import { MAX_AGY_SCHEMA_BYTES, normalizeAgyOutputSchema } from "./lib/structured-output.js";
 import { normalizeConversationSelection } from "./lib/request.js";
 
 async function resolveToolDir(cwd: string, dir?: string): Promise<string> {
@@ -179,6 +180,13 @@ export function registerAgyTools(pi: ExtensionAPI): void {
           default: true,
         }),
       ),
+      json_schema: Type.Optional(
+        Type.String({
+          description: "Inline JSON Schema object encoded as a string (not a file path; no references). Validated output is returned in details.structured_output.",
+          minLength: 2,
+          maxLength: MAX_AGY_SCHEMA_BYTES,
+        }),
+      ),
       background: Type.Optional(
         Type.Boolean({
           description:
@@ -193,6 +201,7 @@ export function registerAgyTools(pi: ExtensionAPI): void {
       const abortSignal = signal ?? new AbortController().signal;
       const timeoutMs = Math.min(params.timeout_ms ?? DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS);
       const mode = resolveAgyMode(params.mode);
+      const jsonSchema = params.json_schema === undefined ? undefined : normalizeAgyOutputSchema(params.json_schema);
       const model = params.model as AgyModel | undefined;
       const contextMode = (params.context ?? "none") as AgyContextMode;
       const selection = normalizeConversationSelection(params);
@@ -248,6 +257,7 @@ export function registerAgyTools(pi: ExtensionAPI): void {
         continue: params.continue,
         new_session: params.new_session,
         stream: params.stream ?? true,
+        json_schema: jsonSchema,
         context: effectiveContextMode,
         context_text: contextText,
       };
@@ -266,6 +276,7 @@ export function registerAgyTools(pi: ExtensionAPI): void {
           agent,
           cwd,
           prompt: params.prompt,
+          jsonSchema,
           contextMode: effectiveContextMode,
           contextText,
           dirt,
@@ -308,6 +319,7 @@ export function registerAgyTools(pi: ExtensionAPI): void {
                 text: result.text,
                 conversationId: result.details.conversation_id,
                 details: result.details,
+                error: result.details.structured_output_error,
               }),
             ),
         });
@@ -332,6 +344,13 @@ export function registerAgyTools(pi: ExtensionAPI): void {
         },
       );
 
+      if (result.details.structured_output_error) {
+        // Pi marks thrown tool calls as failed. The execution layer has already
+        // saved the completed conversation and preserved the child reply.
+        const conversationId = result.details.conversation_id;
+        const resume = conversationId ? `\nConversation: ${JSON.stringify(conversationId.slice(0, 128))}` : "";
+        throw new Error(`${truncate(result.text)}${resume}`);
+      }
       return {
         content: [{ type: "text", text: truncate(result.text || "(empty response)") }],
         details: result.details,
@@ -536,7 +555,7 @@ export function registerAgyTools(pi: ExtensionAPI): void {
       }
       if (action === "collect") {
         const task = runner.collect(params.handle);
-        const body = task.state === "done"
+        const body = task.text !== undefined || task.state === "done"
           ? truncate(task.text ?? "(empty response)")
           : `${task.state}${task.error ? `: ${task.error}` : ""}`;
         const conversation = task.conversationId ? `\nconversation: ${task.conversationId}` : "";

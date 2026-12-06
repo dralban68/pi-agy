@@ -50,9 +50,12 @@ export async function readAgyConfigFile(configPath: string, signal?: AbortSignal
 export interface AgyConfig {
   /**
    * Auto-approve agy tool permission requests for accept-edits runs
-   * (`--dangerously-skip-permissions`). Default `true`. When `false`,
-   * accept-edits runs without the permission bypass — agy print mode has
-   * no interactive approval path, so restricted operations may fail.
+   * (`--dangerously-skip-permissions`). Default `true`. When `false`, the run
+   * omits the bypass and denies agy's own shell and write tools for the
+   * session, because agy's print mode has no interactive approval path and
+   * proceeds regardless of the flag. Reads and replies still work. agy
+   * replaces a whole `permissions` block when the session document carries
+   * one, so your own rules are re-sent with the two deny rules appended.
    */
   skipPermissions?: boolean;
   /** Default model alias when agy_execute omits model/tier (e.g. "flash-medium"). */

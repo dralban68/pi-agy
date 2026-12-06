@@ -1,0 +1,3 @@
+# Corpus provenance records byte counts and replays newline-delimited frames.
+tests/fixtures/agy-corpus/*.jsonl text eol=lf
+tests/fixtures/agy-corpus/*.stderr.txt text eol=lf

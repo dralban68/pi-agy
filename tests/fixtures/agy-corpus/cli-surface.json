@@ -1,0 +1,121 @@
+{
+  "version": "1.5.25",
+  "capturedAt": "2026-12-06T16:20:28.741Z",
+  "flags": [
+    "--add-dir",
+    "--agent",
+    "--continue",
+    "--conversation",
+    "--dangerously-skip-permissions",
+    "--disable-slash-commands",
+    "--effort",
+    "--input-format",
+    "--json-schema",
+    "--log-file",
+    "--mode",
+    "--model",
+    "--new-project",
+    "--output-format",
+    "--print",
+    "--print-timeout",
+    "--project",
+    "--prompt",
+    "--prompt-interactive",
+    "--remote-agent",
+    "--remote-control",
+    "--resume",
+    "--sandbox",
+    "--settings"
+  ],
+  "subcommands": [
+    "acp",
+    "agent",
+    "agents",
+    "changelog",
+    "conversations",
+    "help",
+    "install",
+    "mcp",
+    "mic-serve",
+    "models",
+    "plugin",
+    "plugins",
+    "remote-control",
+    "update",
+    "usage"
+  ],
+  "subcommandFlags": {
+    "acp": [
+      "--add-dir",
+      "--agent",
+      "--app",
+      "--app-data-dir",
+      "--cli",
+      "--cloud",
+      "--dangerously-skip-permissions",
+      "--disable",
+      "--disable-telemetry",
+      "--gemini",
+      "--gemini-dir",
+      "--help",
+      "--ide",
+      "--ide-mcp-port",
+      "--include-default-customizations",
+      "--is",
+      "--log-file",
+      "--login",
+      "--override",
+      "--process-per-session",
+      "--sandbox",
+      "--stdio",
+      "--use",
+      "--worker"
+    ],
+    "agent": [
+      "--help"
+    ],
+    "agents": [
+      "--help"
+    ],
+    "changelog": [
+      "--help"
+    ],
+    "conversations": [
+      "--help"
+    ],
+    "help": [
+      "--help"
+    ],
+    "install": [
+      "--dir",
+      "--help",
+      "--skip-aliases",
+      "--skip-path"
+    ],
+    "mcp": [
+      "--help"
+    ],
+    "mic-serve": [
+      "--addr",
+      "--help"
+    ],
+    "models": [
+      "--help"
+    ],
+    "plugin": [
+      "--help"
+    ],
+    "plugins": [
+      "--help"
+    ],
+    "remote-control": [
+      "--help"
+    ],
+    "update": [],
+    "usage": [
+      "--help",
+      "--json",
+      "--output-format"
+    ]
+  }
+}

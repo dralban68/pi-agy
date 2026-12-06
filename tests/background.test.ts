@@ -434,7 +434,8 @@ describe("background tools", () => {
     const raw =
       JSON.stringify({
         event: "result",
-        result: { status: "SUCCESS", response: "background done", conversation_id: "conv-bg" },
+        result: { status: "SUCCESS", response: "background done", conversation_id: "conv-bg",
+          structured_output: { answer: "bg-structured-marker" } },
       }) + "\n";
     await withFakeAgy(raw, async () => {
       resetPreflightCache();
@@ -449,7 +450,7 @@ describe("background tools", () => {
         const ctx = { cwd: workDir } as unknown as Parameters<CapturedTool["execute"]>[4];
         const started = await executeTool.execute(
           "call-1",
-          { prompt: "background job", mode: "plan", background: true },
+          { prompt: "background job", mode: "plan", background: true, json_schema: '{"type":"object"}' },
           new AbortController().signal,
           undefined,
           ctx,
@@ -482,6 +483,7 @@ describe("background tools", () => {
           await new Promise((resolve) => setTimeout(resolve, 100));
         }
         assert.equal(terminal?.state, "done");
+        assert.doesNotMatch(JSON.stringify(terminal), /bg-structured-marker/);
         const collected = await tasksTool.execute(
           "call-4",
           { action: "collect", handle },
@@ -491,6 +493,7 @@ describe("background tools", () => {
         );
         assert.match(collected.content[0].text, /background done/);
         assert.equal(collected.details.task.conversationId, "conv-bg");
+        assert.deepEqual(collected.details.task.details.structured_output, { answer: "bg-structured-marker" });
         const listed = await tasksTool.execute(
           "call-5",
           { action: "list", dir: workDir },

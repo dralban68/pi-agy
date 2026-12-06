@@ -1,0 +1,1 @@
+{"conversation_id":"conv-corpus-1","status":"SUCCESS","response":"CORPUS-JSON-OK\n","duration_seconds":3.7145142079999998,"num_turns":1,"usage":{"input_tokens":14434,"output_tokens":86,"thinking_tokens":79,"cache_read_tokens":0,"total_tokens":14520}}

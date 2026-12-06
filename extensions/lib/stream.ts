@@ -47,16 +47,28 @@ export interface AgyStreamLine {
    * record without a result event, so the fields are honored directly.
    */
   status?: string;
+  /** agy-validated JSON, distinct from the prose response. */
+  structured_output?: unknown;
   response?: string;
   error?: string;
   denied_actions?: unknown;
   duration_seconds?: number;
   usage?: AgyUsage;
-  init?: { model?: string; cwd?: string };
+  init?: {
+    model?: string;
+    cwd?: string;
+    /** agy's own posture, e.g. "always-proceed" in print mode. */
+    permission_mode?: string;
+    /** Native tool names agy advertises for this run. */
+    tools?: string[];
+    /** Slash commands agy expanded into the prompt, e.g. the plan system command. */
+    expanded_commands?: Array<{ name?: string; type?: string }>;
+  };
   step_update?: AgyStepUpdate;
   result?: {
     conversation_id?: string;
     status?: string;
+    structured_output?: unknown;
     response?: string;
     error?: string;
     denied_actions?: unknown;
@@ -69,6 +81,7 @@ export interface AgyRunResult {
   response: string;
   /** Internal marker distinguishing a valid empty response from no response. */
   response_complete?: boolean;
+  structured_output?: unknown;
   /** Authoritative terminal status when agy supplied one. */
   terminal_status?: string;
   /** Bounded terminal error detail from the result envelope. */
@@ -318,6 +331,19 @@ export function summarizeAgyDeniedActions(value: unknown, max = 12): string {
   return labels.join(", ");
 }
 
+/** Attach structured output only to the same successful terminal response. */
+function copyStructuredOutput(
+  next: AgyRunResult,
+  terminal: { status?: unknown; response?: unknown; structured_output?: unknown },
+): void {
+  if (typeof terminal.status === "string" && /^(?:SUCCESS|OK)$/i.test(terminal.status.trim()) &&
+      typeof terminal.response === "string" && terminal.structured_output !== undefined) {
+    next.structured_output = terminal.structured_output;
+  } else {
+    delete next.structured_output;
+  }
+}
+
 export function accumulateRunResult(parsed: AgyStreamLine, current: AgyRunResult): AgyRunResult {
   const next = { ...current };
 
@@ -328,6 +354,7 @@ export function accumulateRunResult(parsed: AgyStreamLine, current: AgyRunResult
   // in-stream instead of falling back to the bounded raw capture.
   if (Object.hasOwn(parsed, "status")) {
     next.terminal_status = typeof parsed.status === "string" ? parsed.status : "(invalid)";
+    if (!parsed.event) copyStructuredOutput(next, parsed);
   }
   if (typeof parsed.response === "string") {
     next.response = capResponse(parsed.response);
@@ -348,6 +375,7 @@ export function accumulateRunResult(parsed: AgyStreamLine, current: AgyRunResult
   if (step) next.subagents = observeAgySubagents(next.subagents, step);
 
   if (parsed.result) {
+    copyStructuredOutput(next, parsed.result);
     if (typeof parsed.result.conversation_id === "string") {
       next.conversation_id = parsed.result.conversation_id;
     }
@@ -420,6 +448,7 @@ function mergeJsonEnvelope(parsed: unknown, current: AgyRunResult): AgyRunResult
   }
   if (Object.hasOwn(record, "status")) {
     next.terminal_status = typeof record.status === "string" ? record.status : "(invalid)";
+    copyStructuredOutput(next, record);
     found = true;
   }
   if (typeof record.response === "string") {

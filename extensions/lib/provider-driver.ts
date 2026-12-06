@@ -155,6 +155,8 @@ const MAX_TURN_TEXT_CHARS = 512_000;
 const MAX_ACTIVITY_ENTRIES = 32;
 const MAX_STDERR_TAIL_CHARS = 8_000;
 const LIFECYCLE_LIMIT = 24;
+const QUOTA_REJECTION_STATUSES = new Set(["RESOURCE_EXHAUSTED", "RATE_LIMITED", "429"]);
+const QUOTA_REJECTION_DETAIL = /\b(?:resource[_ -]exhausted|rate[_ -]limit(?:ed| exceeded)?|quota[_ ](?:has been )?(?:exhausted|exceeded|reached)|insufficient[_ ]quota|exceed(?:ed|s|ing)? (?:your |the )?quota|(?:http|status(?: code)?|error)[: ]+429)\b/i;
 
 interface TurnPhase {
   resolve: (end: DriverTurnEnd) => void;
@@ -820,12 +822,17 @@ export class AgyProviderDriver {
     const status = result.terminal_status;
     if (status && status !== "SUCCESS" && status !== "OK") {
       const detail = result.terminal_error ? `: ${result.terminal_error}` : "";
+      const quotaHint = QUOTA_REJECTION_STATUSES.has(status) ||
+        QUOTA_REJECTION_DETAIL.test(result.terminal_error ?? "");
+      const recovery = quotaHint
+        ? "\nCheck /agy usage for quota and reset times, or select a model from a different quota family with /model."
+        : "";
       this.settleError(
         turn,
         new Error(
           isAgyAuthFailure(result.terminal_error)
             ? `${AGY_AUTH_RECOVERY} (agy said: ${result.terminal_error})`
-            : `agy provider turn failed (${status})${detail}`,
+            : `agy provider turn failed (${status})${detail}${recovery}`,
         ),
       );
       return;

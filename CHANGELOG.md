@@ -5,6 +5,13 @@ reasoning belong in the commit body. Group by release only; themed subsections a
 for releases big enough to need them.
 -->
 
+## Unreleased
+
+- With `skipPermissions` off, accept-edits delegation now applies explicit deny rules to agy’s native shell and file-write tools.
+- A no-bypass run and a bridged provider turn keep your own `permissions` rules; agy replaces that whole block with the session document, so the rules are now re-sent alongside pi-agy’s two deny rules.
+- Provider quota rejections explain how to check limits or switch models.
+- `agy_execute` accepts an inline `json_schema` and returns agy’s validated structured output separately from the reply text.
+
 ## 0.9.0
 
 - Opt into a smaller Antigravity provider prompt with `/agy lean on`, with on-demand Pi tool schemas and the same native shell/write restrictions.

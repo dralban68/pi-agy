@@ -14,6 +14,8 @@ import {
   namesEffortTierInId,
   normalizeAgyAgentName,
 } from "./inspect.js";
+import { normalizeAgyOutputSchema } from "./structured-output.js";
+import { buildAgyDenySettings } from "./permissions.js";
 import type { AgyEffort, AgyModel, AgyOptions } from "./cli.js";
 
 // agy >= 1.1.28 returns partial output with exit 0 when its own print timeout
@@ -163,7 +165,10 @@ export function buildAgyArgs(options: AgyOptions): string[] {
   const writes = mode === "accept-edits";
   const skipPermissions = options.skipPermissions ?? true;
   const useStream = options.stream ?? true;
-  const structured = mode !== "accept-edits" || useStream;
+  const schema = options.json_schema === undefined ? undefined : normalizeAgyOutputSchema(options.json_schema);
+  const isCommand = isAgyCommandPrompt(options.prompt);
+  if (schema && isCommand) throw new Error("agy json_schema is for tasks, not agy slash commands");
+  const structured = mode !== "accept-edits" || useStream || schema !== undefined;
   // An exact id only needs the one check agy reports on its own terms (`--model
   // …-medium conflicts with --effort`): it names its tier, so no effort can be
   // layered on. Catalog coverage is unnecessary there, and an unsupported tier
@@ -190,11 +195,20 @@ export function buildAgyArgs(options: AgyOptions): string[] {
     // - A plan run: agy warns "`--mode plan` has no effect while slash command
     //   expansion is disabled" and silently runs in the default mode, so the
     //   flag made every plan delegation write files instead of planning.
-    ...(mode === "plan" || isAgyCommandPrompt(options.prompt)
+    ...(mode === "plan" || isCommand
       ? []
       : ["--disable-slash-commands"]),
     ...(mode === "sandbox" ? ["--sandbox"] : ["--mode", mode]),
     ...(writes && skipPermissions ? ["--dangerously-skip-permissions"] : []),
+    // Print mode has no interactive approval path and reports
+    // `permission_mode: "always-proceed"` with or without the bypass, so
+    // omitting the flag is not a restriction by itself. Without the bypass,
+    // deny agy's own shell and write tools for the session: reads and replies
+    // still work, and a restricted operation fails visibly instead of
+    // silently proceeding (captured in tests/fixtures/agy-corpus).
+    // `session_settings` already carries the user's own block; the fallback is
+    // the deny-only document, so a direct caller stays deterministic.
+    ...(writes && !skipPermissions ? ["--settings", options.session_settings ?? buildAgyDenySettings()] : []),
     ...(options.effort && effortCapable ? ["--effort", options.effort] : []),
     ...(agent ? ["--agent", agent] : []),
   ];
@@ -209,6 +223,7 @@ export function buildAgyArgs(options: AgyOptions): string[] {
     args.push("--output-format", useStream ? "stream-json" : "json");
   }
 
+  if (schema) args.push("--json-schema", schema);
   args.push("-p", options.prompt);
   return args;
 }

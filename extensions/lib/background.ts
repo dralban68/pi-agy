@@ -34,6 +34,8 @@ export interface BackgroundRunCallbacks {
 
 export interface BackgroundRunOutcome {
   text: string;
+  /** The child finished, but the result did not satisfy the requested contract. */
+  error?: string;
   conversationId?: string;
   details?: unknown;
 }
@@ -225,7 +227,8 @@ export class BackgroundTaskRunner {
     record.settled = runPromise
       .then(
         (outcome) => {
-          record.state = "done";
+          record.state = outcome.error ? "error" : "done";
+          record.error = outcome.error;
           record.text = outcome.text;
           record.conversationId = outcome.conversationId;
           record.details = outcome.details;

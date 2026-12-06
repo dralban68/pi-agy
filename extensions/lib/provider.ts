@@ -60,6 +60,7 @@ export {
 } from "./provider-prompt.js";
 
 import { withDirLock } from "./lock.js";
+import { buildAgyDenySettings, agySettingsPath, readAgyUserPermissions } from "./permissions.js";
 import type { McpBridgeHandle } from "./provider-mcp.js";
 import type { BridgeToolDef } from "./provider-tools.js";
 import {
@@ -122,10 +123,15 @@ export interface ProviderTurnCallbacks {
  * servers keep the user's configured permission policy. Verified against agy
  * 1.5.14 by `npm run test:bridge`: agy reports the request as "blocked by a
  * permission check matching a user-configured deny rule", the file is never
- * created, and the same request without the document does run.
+ * created, and the same request without the document does run. The rules
+ * themselves are shared with the delegation path (`skipPermissions: false`),
+ * so both surfaces deny the same two capabilities. Because agy replaces the
+ * whole `permissions` block with the one in this document, the user's own
+ * rules are re-sent beside ours (`readAgyUserPermissions`) rather than
+ * dropped for the turn.
  */
-export function buildProviderPermissionSettings(): string {
-  return JSON.stringify({ permissions: { deny: ["command(*)", "write_file(*)"] } });
+export function buildProviderPermissionSettings(userPermissions?: unknown): string {
+  return buildAgyDenySettings(userPermissions);
 }
 
 export interface ProviderTurnRequest {
@@ -337,7 +343,10 @@ export function getProviderRunner(dir: string): ProviderTurnRunner {
             bridgeInstance: bridgeState?.kind === "ready" ? bridgeState.instance : undefined,
             lean,
             bridgeTools: bridge ? fingerprint : undefined, imageRoot,
-            settingsJson: bridge ? buildProviderPermissionSettings() : undefined,
+            settingsJson: bridge
+              // Stock turns read the real home; lean turns read the staged one.
+              ? buildProviderPermissionSettings(readAgyUserPermissions(agySettingsPath(lean?.home)))
+              : undefined,
           }, {
             prompt: request.prompt, resumeConversationId: request.resumeConversationId,
             usageBaseline: request.usageBaseline,

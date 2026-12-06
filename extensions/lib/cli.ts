@@ -42,6 +42,9 @@ export type AgyOptions = AgyModelSelector & {
   continue?: boolean;
   stream?: boolean;
   skipPermissions?: boolean;
+  /** Session deny document; built with the user's own rules merged in when known. */
+  session_settings?: string;
+  json_schema?: string;
 }
 
 export type { AgyModelCatalog } from "./inspect.js";

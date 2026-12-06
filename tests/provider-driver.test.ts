@@ -859,3 +859,53 @@ describe("retained terminal consumption reuse", () => {
     });
   }
 });
+
+describe("provider quota rejection guidance", () => {
+  const hint = /Check \/agy usage.*\/model/;
+  const cases = [
+    { status: "RESOURCE_EXHAUSTED", error: "", expected: true },
+    { status: "ERROR", error: "upstream RESOURCE_EXHAUSTED", expected: true },
+    { status: "ERROR", error: "upstream HTTP 429", expected: true },
+    { status: "ERROR", error: "Rate limit exceeded", expected: true },
+    { status: "ERROR", error: "Quota exceeded for gemini-4-neon-low", expected: true },
+    { status: "ERROR", error: "You have exceeded your quota", expected: true },
+    { status: "ERROR", error: "insufficient_quota", expected: true },
+    { status: "ERROR", error: "upstream QUOTA_EXHAUSTED", expected: true },
+    { status: "ERROR", error: "missing file on line 429", expected: false },
+    { status: "UNAVAILABLE", error: "upstream unavailable", expected: false },
+    { status: "ERROR", error: "authentication required (HTTP 429)", auth: true, expected: false },
+    { status: "SUCCESS", error: "", response: "Example HTTP 429 response", expected: false },
+  ];
+  for (const { status, error, response, auth, expected } of cases) {
+    it(`handles ${status}: ${error || response || "no details"} without resubmitting`, async () => {
+      let writes = 0;
+      await withTimingFakeAgy({
+        onSpawn: (_args, child) => {
+          const stdin = new PassThrough();
+          Object.assign(child, { stdin });
+          stdin.on("data", () => {
+            writes++;
+            const event = { event: "result", result: { status, error, response } };
+            queueMicrotask(() => child.stdout.write(`${JSON.stringify(event)}\n`));
+          });
+        },
+      }, async () => {
+        const driver = track(new AgyProviderDriver());
+        const pending = awaitWithWatchdog(driver.turn(profile, turnOptions()), "provider result");
+        if (status === "SUCCESS") {
+          assert.equal(expectDone(await pending).text, response);
+        } else {
+          await assert.rejects(pending, (failure: Error) => {
+            if (auth) assert.match(failure.message, /agy is not signed in/);
+            else assert.ok(failure.message.includes(`(${status})`));
+            if (error) assert.ok(failure.message.includes(error));
+            assert.equal(hint.test(failure.message), expected);
+            return true;
+          });
+        }
+        assert.equal(writes, 1);
+        assert.equal(driver.snapshot().stats.spawns, 1);
+      });
+    });
+  }
+});
