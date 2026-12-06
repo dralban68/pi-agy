@@ -432,7 +432,11 @@ async function providerCheck(cwd: string, signal?: AbortSignal): Promise<AgyDoct
     if (diagnostics?.cacheReadTokens !== undefined) {
       parts.push(`last turn: ${diagnostics.cacheReadTokens} cache-read tokens`);
     }
-    if (diagnostics) parts.push(`${diagnostics.deniedActions} denied action(s) last turn`);
+    if (diagnostics) {
+      parts.push(diagnostics.deniedActions === undefined
+        ? "denied-action count not reported"
+        : `${diagnostics.deniedActions} denied action(s) reported last turn`);
+    }
     parts.push(catalog.source === "empty"
       ? "catalog empty"
       : `catalog ${catalog.source} (${catalog.count} models${catalog.ageMs === undefined ? "" : `, observed ${Math.floor(catalog.ageMs / 60_000)}m ago`})`);

@@ -15,8 +15,7 @@ import * as path from "node:path";
 import { mkdtemp, rm } from "node:fs/promises";
 
 import { AgyProviderDriver } from "../extensions/lib/provider-driver.js";
-import { resolveAgyModelId } from "../extensions/lib/args.js";
-import { inspectAgyModels } from "../extensions/lib/inspect.js";
+import { discoverLiveModel } from "./live-model.js";
 
 const dir = await mkdtemp(path.join(os.tmpdir(), "pi-agy-live-provider-"));
 const driver = new AgyProviderDriver({ idleMs: 60_000 });
@@ -24,30 +23,19 @@ const driver = new AgyProviderDriver({ idleMs: 60_000 });
 const controller = new AbortController();
 const timeoutMs = 120_000;
 
-// Discovery first: the alias resolves only against an observed catalog, and the
-// default alias keeps a budget-friendly target without naming a model id.
-await inspectAgyModels(dir, controller.signal, timeoutMs);
-const modelId = process.argv[2] ?? resolveAgyModelId("flash-low");
-assert.ok(modelId, "no catalog match for flash-low; run `agy models` first");
-
-const profile = {
-  dir,
-  fullModel: modelId,
-  // No bypass: the prompts below need no tools, and a live test must not
-  // inherit write permission from the provider default.
-  skipPermissions: false,
-};
-
 // Keep both prompts cheap and tool-free; the assertion target is the envelope.
 const firstPrompt = "Reply with only the single word: ok";
 const secondPrompt = "Reply with only the single word: again";
 
 try {
-  const catalog = await inspectAgyModels(dir, controller.signal, timeoutMs);
-  assert.ok(
-    Object.values(catalog).includes(modelId),
-    `${modelId} is not in the discovered catalog`,
-  );
+  const modelId = await discoverLiveModel(dir, controller.signal, timeoutMs);
+  const profile = {
+    dir,
+    fullModel: modelId,
+    // No bypass: the prompts below need no tools, and a live test must not
+    // inherit write permission from the provider default.
+    skipPermissions: false,
+  };
 
   const first = await driver.turn(profile, {
     prompt: firstPrompt,

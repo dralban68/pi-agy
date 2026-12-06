@@ -53,6 +53,8 @@ export interface TranscriptAnchor {
   system_prompt_hash?: string;
   /** Bridged tool catalog key in force. */
   bridge_tools_key?: string;
+  /** Lean and stock turns never share an agy conversation. */
+  provider_lean?: true;
   /** Cumulative native usage of the conversation after that turn. */
   usage_snapshot?: { input: number; output: number; cache_read: number; thinking?: number };
 }
@@ -85,6 +87,7 @@ export function normalizeTranscriptAnchor(value: unknown): TranscriptAnchor | un
   }
   if (isFingerprint(record.system_prompt_hash)) anchor.system_prompt_hash = record.system_prompt_hash;
   if (isFingerprint(record.bridge_tools_key)) anchor.bridge_tools_key = record.bridge_tools_key;
+  if (record.provider_lean === true) anchor.provider_lean = true;
   const snapshot = normalizeUsageSnapshot(record.usage_snapshot);
   if (snapshot) {
     anchor.usage_snapshot = {

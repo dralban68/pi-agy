@@ -17,6 +17,7 @@ import * as path from "node:path";
 import { loadAgyConfig } from "./config.js";
 import {
   BUILTIN_BRIDGE_TOOL_NAMES,
+  LEAN_RESERVED_TOOL_NAMES,
   projectBridgeTools,
   bridgeToolsFingerprint,
   type ProviderToolSource,
@@ -142,6 +143,7 @@ export interface ProviderTurnRequest {
   /** Cumulative usage snapshot an earlier process recorded for that conversation. */
   usageBaseline?: ValidatedAgyUsage;
   skipPermissions: boolean;
+  lean?: boolean;
   /** Pi tools projected for this turn (refreshed per turn). */
   bridgedTools: BridgeToolDef[];
   callbacks?: ProviderTurnCallbacks;
@@ -267,7 +269,9 @@ export function getProviderRunner(dir: string): ProviderTurnRunner {
             skipPermissions: request.skipPermissions,
           });
           if (guardError) throw new Error(guardError);
+          if (request.lean && !bridge) throw new Error("Lean mode requires a running Pi tool bridge.");
           owned.bridge = bridge;
+          const lean = request.lean ? await bridge!.stageLeanHome() : undefined;
           // Workspace-scoped: this child may read its own workspace's staged
           // attachments, never another workspace's.
           const imageRoot = await ensureImageStagingRoot(request.dir).catch(() => undefined);
@@ -280,7 +284,7 @@ export function getProviderRunner(dir: string): ProviderTurnRunner {
             release(owned, new Error(message));
           };
           if (bridge) {
-            bridge.setTools(request.bridgedTools);
+            bridge.setTools(request.bridgedTools, { lean: !!lean });
             bridge.setParkHandler((park) => {
               if (owned.failure) return false;
               owned.parks.add(park.callId);
@@ -291,7 +295,8 @@ export function getProviderRunner(dir: string): ProviderTurnRunner {
           }
           const end = await driver.turn({
             dir: request.dir, fullModel: request.fullModel, effort: request.effort,
-            skipPermissions: request.skipPermissions, bridgeDir: bridge?.configDir,
+            skipPermissions: request.skipPermissions, bridgeDir: lean ? undefined : bridge?.configDir,
+            lean,
             bridgeTools: bridge ? fingerprint : undefined, imageRoot,
             settingsJson: bridge ? buildProviderPermissionSettings() : undefined,
           }, {
@@ -397,7 +402,8 @@ interface ProviderDiagnostics {
   conversationRestarted?: boolean;
   /** Positive native per-turn cache reads; absent if none were reported. */
   cacheReadTokens?: number;
-  deniedActions: number;
+  /** Structured denial count only; undefined when the CLI did not report it. */
+  deniedActions?: number;
 }
 
 const providerDiagnostics = new Map<string, ProviderDiagnostics>();
@@ -765,6 +771,7 @@ interface SuspendedTurn {
   systemPrompt: string;
   /** Bridged tool catalog fingerprint sent on the originating turn. */
   bridgeToolsKey: string;
+  lean: boolean;
   /** Image staging cleanups owned by the suspended turn. */
   imageCleanups: Array<() => Promise<void>>;
   diagnostics?: ProviderDiagnostics;
@@ -807,13 +814,14 @@ function syncFromAnchor(
 /** The anchor filed for the messages a turn consumed. */
 function anchorForTurn(
   messages: readonly ProviderTranscriptMessage[],
-  turn: { assistantFingerprint: string; systemPromptHash: string; bridgeToolsKey: string; usageSnapshot?: ValidatedAgyUsage },
+  turn: { assistantFingerprint: string; systemPromptHash: string; bridgeToolsKey: string; lean: boolean; usageSnapshot?: ValidatedAgyUsage },
 ): TranscriptAnchor {
   return {
     ...transcriptAnchor(messages),
     assistant_fingerprint: turn.assistantFingerprint,
     system_prompt_hash: turn.systemPromptHash,
     bridge_tools_key: turn.bridgeToolsKey,
+    ...(turn.lean ? { provider_lean: true } : {}),
     ...(turn.usageSnapshot ? { usage_snapshot: anchorUsageSnapshot(turn.usageSnapshot) } : {}),
   };
 }
@@ -860,7 +868,7 @@ export function createAgyStreamSimple(
   messages: ProviderTranscriptMessage[],
   options?: AgyStreamSimpleOptions,
 ) => AgyEventStream {
-  const resumeByModel = new Map<string, string>();
+  const resumeByModel = new Map<string, { id: string; lean: boolean }>();
   const syncByModel = new Map<string, ConversationSyncState>();
   const getRunner = (dir: string): ProviderTurnRunner => deps.runner ?? getProviderRunner(dir);
 
@@ -1022,7 +1030,9 @@ export function createAgyStreamSimple(
         // Compared against a persisted hash, never against a stored prompt.
         let activeSystemPromptHash = textFingerprint(activeSystemPrompt ?? "");
         let activeBridgeToolsKey = "";
+        let lean = false;
         if (prior && hasCompleteDelivery) {
+          lean = prior.lean;
           executedRawModelId = prior.rawModelId;
           activeSystemPrompt = prior.systemPrompt;
           activeSystemPromptHash = textFingerprint(activeSystemPrompt ?? "");
@@ -1088,7 +1098,12 @@ export function createAgyStreamSimple(
             }
             await runImageCleanups(prior.imageCleanups);
           }
-          let resume = hasPriorAssistantTurn ? resumeByModel.get(model.id) : undefined;
+          const config = await loadAgyConfig(undefined, signal);
+          lean = config.providerLean === true;
+          if (lean && config.providerBridge === false) throw new Error("Lean mode requires providerBridge to be enabled.");
+          const previousResume = hasPriorAssistantTurn ? resumeByModel.get(model.id) : undefined;
+          let resume = previousResume?.lean === lean ? previousResume.id : undefined;
+          const modeChanged = previousResume !== undefined && previousResume.lean !== lean;
           let stored: AgySessionRecord | undefined;
           if (hasPriorAssistantTurn) {
             try {
@@ -1098,7 +1113,8 @@ export function createAgyStreamSimple(
             }
           }
           let rejectedSavedConversation = false;
-          if (!resume && stored?.last_conversation_id && stored.last_model === model.id) {
+          if (!resume && !modeChanged && stored?.last_conversation_id && stored.last_model === model.id &&
+            (stored.last_transcript_anchor?.provider_lean === true) === lean) {
             if (transcriptContinuesConversation(stored.last_transcript_anchor, messages)) {
               resume = stored.last_conversation_id;
             } else {
@@ -1106,14 +1122,14 @@ export function createAgyStreamSimple(
             }
           }
           const bridgedTools = projectBridgeTools(options?.tools ?? deps.tools ?? [], {
-            reserved: BUILTIN_BRIDGE_TOOL_NAMES,
+            reserved: lean ? LEAN_RESERVED_TOOL_NAMES : BUILTIN_BRIDGE_TOOL_NAMES,
           });
           activeBridgeToolsKey = bridgeToolsFingerprint(bridgedTools);
           // A fresh process has no in-memory sync, but the record remembers what
           // the last completed turn actually sent. Seeding it is what lets a cold
           // resume send only the new messages instead of replaying the
           // transcript.
-          if (resume && !syncByModel.has(model.id)) {
+          if (resume && syncByModel.get(model.id)?.conversationId !== resume) {
             const anchor =
               stored?.last_conversation_id === resume
                 ? normalizeTranscriptAnchor(stored?.last_transcript_anchor)
@@ -1170,7 +1186,7 @@ export function createAgyStreamSimple(
           let prompt: string;
           if (canDelta) {
             const deltaSync = sync!;
-            const deltaMessages = messages.slice(deltaSync.syncedInputCount + 1);
+            const deltaMessages = conversational.slice(deltaSync.syncedInputCount + 1);
             const staged = await stageImages(collectImageBlocks(deltaMessages), dir);
             pendingImageCleanups.push(staged.cleanup);
             prompt = renderProviderDeltaPrompt(deltaMessages, staged.paths);
@@ -1189,7 +1205,7 @@ export function createAgyStreamSimple(
             promptMode: canDelta ? "delta" : "full",
             promptFallbackReason: deltaFailureReason,
             ...(conversationRestarted ? { conversationRestarted: true } : {}),
-            deniedActions: providerDiagnostics.get(skey)?.deniedActions ?? 0,
+            deniedActions: providerDiagnostics.get(skey)?.deniedActions,
           };
           providerDiagnostics.set(skey, turnDiagnostics);
           // Capture before execution: later invocations can resolve a different
@@ -1207,6 +1223,7 @@ export function createAgyStreamSimple(
             resumeConversationId: resume,
             usageBaseline: sync?.usageSnapshot,
             skipPermissions: deps.skipPermissions ?? true,
+            lean,
             bridgedTools,
             callbacks,
           });
@@ -1247,6 +1264,7 @@ export function createAgyStreamSimple(
             modelId: model.id,
             systemPrompt: activeSystemPrompt,
             bridgeToolsKey: activeBridgeToolsKey,
+            lean,
             imageCleanups: pendingImageCleanups,
             diagnostics: turnDiagnostics,
           });
@@ -1269,7 +1287,7 @@ export function createAgyStreamSimple(
           const cacheReadTokens = result.usage?.cacheRead;
           providerDiagnostics.set(skey, {
             ...turnDiagnostics,
-            deniedActions: result.deniedActions?.length ?? 0,
+            deniedActions: result.deniedActions?.length,
             ...(cacheReadTokens !== undefined && cacheReadTokens > 0 ? { cacheReadTokens } : {}),
           });
         }
@@ -1325,7 +1343,7 @@ export function createAgyStreamSimple(
         else if (result.timedOut) output.stopReason = "length";
         else output.stopReason = "stop";
         if (result.conversationId) {
-          resumeByModel.set(model.id, result.conversationId);
+          resumeByModel.set(model.id, { id: result.conversationId, lean });
           const syncedCount = messages.filter((message) => message.role !== "system").length;
           const syncState: ConversationSyncState | undefined =
             result.aborted || result.timedOut
@@ -1365,9 +1383,10 @@ export function createAgyStreamSimple(
                     assistantFingerprint: syncState.syncedAssistantFingerprint,
                     systemPromptHash: syncState.systemPromptHash,
                     bridgeToolsKey: syncState.bridgeToolsKey,
+                    lean,
                     ...(result.usageSnapshot ? { usageSnapshot: result.usageSnapshot } : {}),
                   })
-                : transcriptAnchor(messages),
+                : { ...transcriptAnchor(messages), ...(lean ? { provider_lean: true } : {}) },
             );
           } catch {
             // Recording failures must never fail a completed turn.

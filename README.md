@@ -161,6 +161,7 @@ Optional file: `$PI_CODING_AGENT_DIR/agy-config.json` (default `~/.pi/agent/agy-
 - `quotaBalancing` — with no default configured, flip to `sonnet` once the Gemini group carried most recent work (≥ 3 conversations in 24h at > 75% share). Tune with `AGY_DEFAULT_MODEL_WINDOW_HOURS`, `AGY_DEFAULT_MODEL_MIN_SESSIONS`, `AGY_DEFAULT_MODEL_GEMINI_SHARE`. Unreadable usage means no signal, never an error.
 - `skipPermissions` — agy's permission-bypass flag for `accept-edits` runs, default `true`. Set `false` to keep agy's own checks; note agy's print mode has no interactive approval path, so restricted operations may then simply fail.
 - `providerBridge` — the provider's Pi-tool bridge, default `true`.
+- `providerLean` — experimental, default `false`. Set `true` to use a minimal stream-json agent with the Pi bridge rather than agy's default tool catalog. Requires `providerBridge`, an existing agy sign-in, and a CLI that supports the staging flags (tested on agy 1.5.25). The same native shell/write deny rules apply; Pi mediates those actions. The staged MCP config contains only the Pi bridge, rather than inheriting your global MCP catalog. Switching the flag starts a new agy conversation from Pi's visible transcript. This isn't an OS sandbox. A live cold-resume check passed on agy 1.5.25; cache hits aren't guaranteed. Lean mode looks up the current Pi tool’s argument schema on demand instead of putting every schema in the prompt. Individual lookup replies are capped at 12,000 characters; use stock mode for tools with larger schemas.
 
 Resolution order: `defaultModel` → `defaultModelCommand` → `quotaBalancing` → built-in fallback.
 
@@ -188,10 +189,14 @@ npm run typecheck
 npm run test:live     # read-only, no inference
 npm run test:bridge   # billable: deny-rule and park-path evidence
 npm run test:provider # billable: two turns, usage and reuse
+npm run test:lean-resume  # billable: four turns in isolated real Pi sessions (Unix)
 npm run test:bridge-contract  # synthetic wiring check, no agy process or inference
+npm run test:bridge-contract -- --lean
+npm run test:bridge-contract -- --lean-missing-auth
+PI_AGY_TEST_LEAN=1 npm run test:bridge  # billable: 64-tool lean catalog, schema lookup and polling
 ```
 
-`test:live` only reads your installed CLI. `test:bridge-contract` drives the provider's real registration, tool projection and loopback MCP transport against an in-memory fake `agy` child: one active Pi tool is listed beside the five bridge builtins, a fixed synthetic call round-trips, a second client initializes on the same bridge, and any real process launch fails the run. It proves local wiring only, not that agy discovers a model or answers a turn. `test:bridge` proves the `--settings` deny document really stops agy's built-in shell tool — with a positive control, so a pass can't mean the model just declined to act — and reports how many bridged calls one turn produces. `test:provider` spends two short turns on a budget alias (`npm run test:provider -- <model-id>`) to assert streamed text, the conversation id, native usage, and that a reused process reports a delta rather than cumulative counters.
+`test:live` only reads your installed CLI. `test:bridge-contract` drives the provider's real registration, tool projection and loopback MCP transport against an in-memory fake `agy` child: one active Pi tool is listed beside the five bridge builtins, a fixed synthetic call round-trips, a second client initializes on the same bridge, and any real process launch fails the run. It proves local wiring only, not that agy discovers a model or answers a turn. `test:bridge` proves the `--settings` deny document really stops agy's built-in shell tool — with a positive control, so a pass can't mean the model just declined to act — reports how many bridged calls one turn produces, and holds a tool result until the real CLI opens a long poll (adds at least 20 seconds). `test:provider` spends two short turns on a low-effort model from the live catalog to assert streamed text, the conversation id, native usage, and that a reused process reports a delta rather than cumulative counters. Both billable checks print the discovered model they select; pass `-- <model-id>` to override it.
 
 Tests are qualified against the Pi SDK fixture at exactly 1.5.2, which needs Node >= 22.19.0 (ran on 22.23.4).
 

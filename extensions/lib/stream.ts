@@ -278,6 +278,9 @@ function cleanDeniedActionField(value: unknown): string | undefined {
 
 export function normalizeAgyDeniedActions(value: unknown): AgyDeniedAction[] | undefined {
   if (!Array.isArray(value)) return undefined;
+  // An explicit empty list reports zero. Omission or an entirely malformed
+  // list does not tell us how many actions agy denied.
+  if (value.length === 0) return [];
   const denied: AgyDeniedAction[] = [];
   const seen = new Set<string>();
   for (const item of value) {
@@ -332,7 +335,7 @@ export function accumulateRunResult(parsed: AgyStreamLine, current: AgyRunResult
   }
   if (typeof parsed.error === "string") next.terminal_error = capTerminalError(parsed.error);
   const topLevelDenied = normalizeAgyDeniedActions(parsed.denied_actions);
-  if (topLevelDenied) next.denied_actions = topLevelDenied;
+  if (topLevelDenied && (topLevelDenied.length || next.denied_actions === undefined)) next.denied_actions = topLevelDenied;
   if (typeof parsed.duration_seconds === "number" && Number.isFinite(parsed.duration_seconds)) {
     next.duration_seconds = parsed.duration_seconds;
   }
@@ -360,7 +363,7 @@ export function accumulateRunResult(parsed: AgyStreamLine, current: AgyRunResult
       next.terminal_error = capTerminalError(parsed.result.error);
     }
     const denied = normalizeAgyDeniedActions(parsed.result.denied_actions);
-    if (denied) next.denied_actions = denied;
+    if (denied && (denied.length || next.denied_actions === undefined)) next.denied_actions = denied;
     if (typeof parsed.result.usage === "object" && parsed.result.usage !== null) {
       next.usage = parsed.result.usage;
     }
@@ -429,7 +432,7 @@ function mergeJsonEnvelope(parsed: unknown, current: AgyRunResult): AgyRunResult
     found = true;
   }
   const denied = normalizeAgyDeniedActions(record.denied_actions);
-  if (denied) {
+  if (denied && (denied.length || next.denied_actions === undefined)) {
     next.denied_actions = denied;
     found = true;
   }

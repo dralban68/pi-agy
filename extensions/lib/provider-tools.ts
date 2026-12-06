@@ -154,6 +154,11 @@ export const BUILTIN_BRIDGE_TOOL_NAMES: ReadonlySet<string> = new Set([
   "bridge_poll_result",
 ]);
 
+export const LEAN_TOOL_INFO_NAME = "bridge_tool_info";
+export const LEAN_RESERVED_TOOL_NAMES: ReadonlySet<string> = new Set([
+  ...BUILTIN_BRIDGE_TOOL_NAMES, LEAN_TOOL_INFO_NAME,
+]);
+
 export function projectBridgeTools(
   sources: ProviderToolSource[],
   options?: {

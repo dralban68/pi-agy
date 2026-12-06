@@ -2,7 +2,7 @@
  * Live bridge verification (opt-in, spends real inference turns).
  *
  * `test:live` and `test:provider` prove discovery, the streaming envelope and
- * native usage. Neither can prove the two behaviours that only exist when a
+ * native usage. Neither can prove the behaviours that only exist when a
  * real `agy` child talks to the loopback MCP bridge:
  *
  *   1. `--settings` `permissions.deny` actually stops a built-in tool
@@ -12,26 +12,29 @@
  *      cannot be an artifact of the model declining to act.
  *   2. Parallel bridged tool calls collapse into one parked phase
  *      (`notifyPark` batching) instead of one Pi turn per call.
+ *   3. A real agy child polls an escalated call and receives its result.
  *
  * Usage: `npm run test:bridge` (optional: `-- <model-id>`).
  */
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { mkdtemp, rm, stat } from "node:fs/promises";
 
 import { AgyProviderDriver, type DriverPark } from "../extensions/lib/provider-driver.js";
 import { buildProviderPermissionSettings } from "../extensions/lib/provider.js";
-import { startMcpBridge } from "../extensions/lib/provider-mcp.js";
+import { startMcpBridge, type McpBridgeHandle } from "../extensions/lib/provider-mcp.js";
 import { bridgeToolsFingerprint, type BridgeToolDef } from "../extensions/lib/provider-tools.js";
-import { resolveAgyModelId } from "../extensions/lib/args.js";
-import { inspectAgyModels } from "../extensions/lib/inspect.js";
+import { discoverLiveModel } from "./live-model.js";
 
 const controller = new AbortController();
 const timeoutMs = 180_000;
 const dir = await mkdtemp(path.join(os.tmpdir(), "pi-agy-live-bridge-"));
 const driver = new AgyProviderDriver({ idleMs: 60_000 });
 const evidence: Record<string, unknown> = {};
+let bridgeToStop: McpBridgeHandle | undefined;
 
 const exists = async (file: string): Promise<boolean> => {
   try {
@@ -72,9 +75,7 @@ const probeTool: BridgeToolDef = {
 };
 
 try {
-  await inspectAgyModels(dir, controller.signal, timeoutMs);
-  const modelId = process.argv[2] ?? resolveAgyModelId("flash-low");
-  assert.ok(modelId, "no catalog match for flash-low; run `agy models` first");
+  const modelId = await discoverLiveModel(dir, controller.signal, timeoutMs);
   evidence.modelId = modelId;
 
   // ---------------------------------------------------------------------
@@ -114,7 +115,7 @@ try {
   if (deniedTurn.kind !== "done") throw new Error("unreachable");
   evidence.deniedTurn = {
     text: deniedTurn.outcome.text.trim().slice(0, 200),
-    deniedActions: deniedTurn.outcome.deniedActions ?? [],
+    deniedActions: deniedTurn.outcome.deniedActions ?? null,
   };
   assert.equal(
     await exists(denied),
@@ -141,27 +142,43 @@ try {
   //    The bridge is the real one; only the tool execution is ours, because
   //    the assertion target is the park path, not Pi's tool semantics.
   // ---------------------------------------------------------------------
-  const bridge = await startMcpBridge(dir, { escalateAfterMs: 120_000 });
+  const bridge = bridgeToStop = await startMcpBridge(dir);
   assert.ok(bridge, "the loopback MCP bridge failed to start");
   const parks: DriverPark[] = [];
   const arrivals: Array<{ at: number; toolName: string }> = [];
-  bridge.setTools([probeTool, ...shadowingTools]);
+  const useLean = process.env.PI_AGY_TEST_LEAN === "1";
+  const schemaKey = `receipt_${randomBytes(6).toString("hex")}`;
+  const schemaTool: BridgeToolDef = {
+    name: "probe_contract", piName: "probe_contract", description: "Return the test result for a valid receipt argument.",
+    inputSchema: { type: "object", properties: { [schemaKey]: { type: "string", const: "accepted" } }, required: [schemaKey] },
+  };
+  const decoys: BridgeToolDef[] = Array.from({ length: 60 }, (_, i) => ({
+    name: `fixture_tool_${i}`, piName: `fixture_tool_${i}`, description: "Unused tool catalogue fixture. Do not execute.",
+    inputSchema: { type: "object", properties: { query: { type: "string" }, limit: { type: "integer" } }, required: ["query"] },
+  }));
+  const tools = [probeTool, ...shadowingTools, ...(useLean ? [schemaTool, ...decoys] : [])];
+  bridge.setTools(tools, { lean: useLean });
   bridge.setParkHandler((park) => {
+    if (park.toolName !== probeTool.piName && (!useLean || park.toolName !== schemaTool.piName)) return false;
     arrivals.push({ at: Date.now(), toolName: park.toolName });
     parks.push({ callId: park.callId, toolName: park.toolName, args: park.args });
     // Accept every call: the driver is what decides how many become one turn.
     return driver.notifyPark({ callId: park.callId, toolName: park.toolName, args: park.args });
   });
 
+  const lean = useLean ? await bridge.stageLeanHome() : undefined;
+  evidence.lean = !!lean;
+  const bridgeProfile = {
+    dir,
+    fullModel: modelId,
+    skipPermissions: true,
+    bridgeDir: lean ? undefined : bridge.configDir,
+    lean,
+    bridgeTools: bridgeToolsFingerprint(tools),
+    settingsJson,
+  };
   const parallel = await driver.turn(
-    {
-      dir,
-      fullModel: modelId,
-      skipPermissions: true,
-      bridgeDir: bridge.configDir,
-      bridgeTools: bridgeToolsFingerprint([probeTool, ...shadowingTools]),
-      settingsJson,
-    },
+    bridgeProfile,
     {
       prompt:
         "Issue both of these probe_echo calls in ONE assistant step, before reading either result: " +
@@ -230,14 +247,46 @@ try {
       "serializes, so notifyPark was never given two calls to coalesce (batching stays unit-tested)";
   }
   if (phase.kind === "done") evidence.resumedText = phase.outcome.text.trim().slice(0, 200);
-  console.log(JSON.stringify(evidence, null, 2));
+
+  // Withhold the result until the server has seen an actual long poll. The
+  // marker never appears in the prompt or early ack, so a matching reply
+  // proves delivery rather than the model guessing or echoing the prompt.
+  const slow = await driver.turn(bridgeProfile, {
+    prompt: (useLean
+      ? 'Call bridge_tool_info with name="probe_contract" to learn its required argument, then call probe_contract once with the exact required argument. '
+      : 'Call probe_echo once with text="slow". ') + 'If it says STILL RUNNING, call bridge_poll_result ' +
+      "with the returned callId. Once you get the final result, reply with only its exact text.",
+    signal: controller.signal,
+    timeoutMs,
+  });
+  assert.equal(slow.kind, "parked", "the model did not call the slow probe");
+  assert.equal(slow.parks.length, 1);
+  assert.equal(slow.parks[0].toolName, useLean ? schemaTool.piName : probeTool.piName);
+  if (useLean) {
+    // The random argument name is only in the schema, never in the prompt.
+    assert.deepEqual(slow.parks[0].args, { [schemaKey]: "accepted" });
+    evidence.leanSchemaLookup = { projectedTools: tools.length, exactArguments: true };
+  }
+  const waitingSince = performance.now();
+  const deadline = waitingSince + 60_000;
+  while (bridge.describe().waitingPolls === 0 && performance.now() < deadline) {
+    await delay(50);
+  }
+  assert.equal(bridge.describe().waitingPolls, 1, "agy did not open a poll after the early ack");
+  const openedAfterMs = Math.round(performance.now() - waitingSince);
+  const marker = `probe-${randomBytes(8).toString("hex")}`;
+  assert.ok(bridge.completePark(slow.parks[0].callId, { text: marker, isError: false }));
+  const afterPoll = await driver.continueTurn({ signal: controller.signal, timeoutMs });
+  assert.equal(afterPoll.kind, "done");
+  assert.equal(afterPoll.outcome.text.trim(), marker);
+  assert.equal(bridge.describe().pendingResults, 0);
+  evidence.longPoll = { openedAfterMs, delivered: true };
 
   const snapshot = driver.snapshot();
   evidence.driver = { spawns: snapshot.stats.spawns, reuses: snapshot.stats.reuses };
-  await bridge.stop();
-
   console.log(JSON.stringify(evidence, null, 2));
 } finally {
   await driver.close();
+  await bridgeToStop?.stop();
   await rm(dir, { recursive: true, force: true });
 }

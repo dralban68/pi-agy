@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { createRequire } from "node:module";
 import { PassThrough } from "node:stream";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Type } from "@sinclair/typebox";
@@ -31,6 +31,10 @@ const fixtureRoot = await mkdtemp(path.join(os.tmpdir(), "pi-agy-bridge-contract
 const workspace = path.join(fixtureRoot, "workspace");
 const agentDir = path.join(fixtureRoot, "agent");
 const previousCwd = process.cwd();
+const previousHome = process.env.HOME;
+const previousUserProfile = process.env.USERPROFILE;
+const lean = process.argv.includes("--lean") || process.argv.includes("--lean-missing-auth");
+const missingAuth = process.argv.includes("--lean-missing-auth");
 const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
 const controller = new AbortController();
 const simulatedLaunches: Array<{ command: string; args: string[] }> = [];
@@ -100,8 +104,7 @@ function makeChild(command: string, args: string[]): FakeChild {
   return child;
 }
 
-async function connectFixtureClient(configDir: string, name: string): Promise<Client> {
-  const configPath = path.join(configDir, ".agents", "mcp_config.json");
+async function connectFixtureClient(configPath: string, name: string): Promise<Client> {
   const config = JSON.parse(await readFile(configPath, "utf8")) as {
     mcpServers: Record<string, { serverUrl: string; headers: Record<string, string> }>;
   };
@@ -117,14 +120,28 @@ async function connectFixtureClient(configDir: string, name: string): Promise<Cl
 }
 
 async function simulateAgyToolLoop(child: FakeChild, args: string[]): Promise<void> {
-  const configDir = args.flatMap((arg, index) => arg === "--add-dir" ? [args[index + 1]] : [])
-    .find((candidate) => candidate && candidate.startsWith(path.join(agentDir, "pi-agy-bridge")));
-  assert.ok(configDir, "the real provider runner did not pass its private bridge directory");
-
-  const clientA = await connectFixtureClient(configDir, "agy-contract-client-a");
+  let configPath: string;
+  if (lean) {
+    const homeAt = args.indexOf("--gemini_dir");
+    const agentAt = args.indexOf("--agent");
+    assert.ok(homeAt >= 0 && agentAt >= 0, "missing private lean launch flags");
+    const home = args[homeAt + 1];
+    assert.ok(home.startsWith(path.join(agentDir, "pi-agy-bridge") + path.sep));
+    const stagedAgent = await readFile(path.join(home, "config", "agents", args[agentAt + 1], "agent.md"), "utf8");
+    assert.match(stagedAgent, /excludeDefaultComponents: true/);
+    configPath = path.join(home, "config", "mcp_config.json");
+    if (process.platform !== "win32") assert.equal((await stat(configPath)).mode & 0o777, 0o600);
+  } else {
+    assert.ok(!args.includes("--gemini_dir") && !args.includes("--agent"), "stock launch selected a custom home or agent");
+    const configDir = args.flatMap((arg, index) => arg === "--add-dir" ? [args[index + 1]] : [])
+      .find((candidate) => candidate && candidate.startsWith(path.join(agentDir, "pi-agy-bridge")));
+    assert.ok(configDir, "the real provider runner did not pass its private bridge directory");
+    configPath = path.join(configDir, ".agents", "mcp_config.json");
+  }
+  const clientA = await connectFixtureClient(configPath, "agy-contract-client-a");
   const listedA = await withinBudget(clientA.listTools(), "client A tools/list");
   observedLists.push(listedA.tools.map((tool) => tool.name));
-  assert.equal(listedA.tools.length, 6, "expected five bridge builtins plus the selected Pi tool");
+  assert.equal(listedA.tools.length, lean ? 7 : 6, "unexpected bridge catalog size");
   const dynamicA = listedA.tools.filter((tool) => tool.name === "diagnostic_marker");
   assert.equal(dynamicA.length, 1);
   assert.deepEqual(dynamicA[0]?.inputSchema, {
@@ -132,6 +149,12 @@ async function simulateAgyToolLoop(child: FakeChild, args: string[]): Promise<vo
     properties: { marker: { type: "string" } },
     required: ["marker"],
   });
+  if (lean) {
+    const info = await withinBudget(clientA.callTool({ name: "bridge_tool_info", arguments: { name: "diagnostic_marker" } }), "lean schema lookup") as { content: Array<{ text: string }> };
+    assert.deepEqual(JSON.parse(info.content[0].text).inputSchema, dynamicA[0].inputSchema);
+  } else {
+    assert.ok(!listedA.tools.some((tool) => tool.name === "bridge_tool_info"));
+  }
   observedSchemas.push(dynamicA[0]?.inputSchema);
   assert.ok(!listedA.tools.some((tool) => tool.name === "askantigravity"));
 
@@ -151,13 +174,13 @@ async function simulateAgyToolLoop(child: FakeChild, args: string[]): Promise<vo
   clients.delete(clientA);
 
   // A second independent transport session must initialize on the same bridge.
-  const clientB = await connectFixtureClient(configDir, "agy-contract-client-b");
+  const clientB = await connectFixtureClient(configPath, "agy-contract-client-b");
   const listedB = await withinBudget(clientB.listTools(), "client B tools/list");
   observedLists.push(listedB.tools.map((tool) => tool.name));
   const dynamicB = listedB.tools.filter((tool) => tool.name === "diagnostic_marker");
   assert.equal(dynamicB.length, 1);
   assert.deepEqual(dynamicB[0]?.inputSchema, observedSchemas[0]);
-  assert.equal(listedB.tools.length, 6);
+  assert.equal(listedB.tools.length, lean ? 7 : 6);
   await withinBudget(clientB.close(), "client B close");
   clients.delete(clientB);
 
@@ -176,6 +199,15 @@ try {
   await mkdir(agentDir, { recursive: true });
   process.chdir(workspace);
   process.env.PI_CODING_AGENT_DIR = agentDir;
+  if (lean) {
+    const fixtureHome = path.join(fixtureRoot, "home");
+    process.env.HOME = fixtureHome;
+    process.env.USERPROFILE = fixtureHome;
+    const appData = path.join(fixtureHome, ".gemini", "antigravity-cli");
+    await mkdir(appData, { recursive: true });
+    if (!missingAuth) await writeFile(path.join(appData, "antigravity-oauth-token"), "fixture (not a credential)");
+    await writeFile(path.join(agentDir, "agy-config.json"), '{"providerLean":true}');
+  }
 
   const spawnStub = mock.method(cp, "spawn", ((command: string, rawArgs: readonly string[]) => {
     if (command !== "agy") {
@@ -264,56 +296,64 @@ try {
     "first provider phase",
   );
   if (loopFailure) throw loopFailure;
-  assert.equal(first.stopReason, "toolUse");
-  const toolCall = first.content.find((block) => block.type === "toolCall") as
-    | { type: "toolCall"; id: string; name: string; arguments: Record<string, unknown> }
-    | undefined;
-  assert.ok(toolCall, "provider did not produce the parked synthetic tool call");
-  assert.equal(toolCall.name, "diagnostic_marker");
-  assert.deepEqual(toolCall.arguments, { marker: "fixture" });
+  if (missingAuth) {
+    assert.equal(first.stopReason, "error");
+    assert.match(first.errorMessage ?? "", /requires an existing agy sign-in/);
+    assert.ok(!simulatedLaunches.some((launch) => launch.args.includes("--input-format")));
+    assert.equal(forbiddenLaunches.length, 0);
+    console.log("lean contract verified: missing auth refuses before any provider launch");
+  } else {
+    assert.equal(first.stopReason, "toolUse");
+    const toolCall = first.content.find((block) => block.type === "toolCall") as
+      | { type: "toolCall"; id: string; name: string; arguments: Record<string, unknown> }
+      | undefined;
+    assert.ok(toolCall, "provider did not produce the parked synthetic tool call");
+    assert.equal(toolCall.name, "diagnostic_marker");
+    assert.deepEqual(toolCall.arguments, { marker: "fixture" });
 
-  // Execute only a fixed fixture function, then deliver its constant marker
-  // through the normal Pi transcript resume adapter.
-  const markerResult = (args: Record<string, unknown>): string => {
-    assert.deepEqual(args, { marker: "fixture" });
-    return "bridge-contract-ok";
-  };
-  const delivered = markerResult(toolCall.arguments);
-  const resumedMessages = [
-    ...initialMessages,
-    { role: "assistant", content: [toolCall] },
-    { role: "toolResult", toolCallId: toolCall.id, toolName: toolCall.name, content: delivered, isError: false },
-    { role: "user", content: "finish the fixture", timestamp: 2 },
-  ];
-  const final = await withinBudget(
-    provider.streamSimple(model, { messages: resumedMessages } as never, { signal: controller.signal } as never).result(),
-    "resumed provider phase",
-  );
-  assert.equal(final.stopReason, "stop");
-  assert.ok(JSON.stringify(final.content).includes("bridge-contract-ok"));
-  assert.equal(firstToolResult, "bridge-contract-ok");
+    // Execute only a fixed fixture function, then deliver its constant marker
+    // through the normal Pi transcript resume adapter.
+    const markerResult = (args: Record<string, unknown>): string => {
+      assert.deepEqual(args, { marker: "fixture" });
+      return "bridge-contract-ok";
+    };
+    const delivered = markerResult(toolCall.arguments);
+    const resumedMessages = [
+      ...initialMessages,
+      { role: "assistant", content: [toolCall] },
+      { role: "toolResult", toolCallId: toolCall.id, toolName: toolCall.name, content: delivered, isError: false },
+      { role: "user", content: "finish the fixture", timestamp: 2 },
+    ];
+    const final = await withinBudget(
+      provider.streamSimple(model, { messages: resumedMessages } as never, { signal: controller.signal } as never).result(),
+      "resumed provider phase",
+    );
+    assert.equal(final.stopReason, "stop");
+    assert.ok(JSON.stringify(final.content).includes("bridge-contract-ok"));
+    assert.equal(firstToolResult, "bridge-contract-ok");
 
-  // The deny document must not depend on which Pi tools this session has. The
-  // fixture declares no bash and no write, which is exactly the restricted
-  // allowlist case: a presence-derived document would emit no --settings and
-  // leave agy's native shell reachable under the default approval bypass.
-  const turnLaunch = simulatedLaunches.find((launch) => launch.args.includes("--input-format"));
-  assert.ok(turnLaunch, "no provider turn launch recorded");
-  const settingsAt = turnLaunch.args.indexOf("--settings");
-  assert.ok(settingsAt >= 0, "bridged turn launched without a permission document");
-  const document = JSON.parse(turnLaunch.args[settingsAt + 1] ?? "{}") as {
-    permissions?: { deny?: string[] };
-  };
-  assert.deepEqual(
-    [...(document.permissions?.deny ?? [])].sort(),
-    ["command(*)", "write_file(*)"],
-    "the turn did not deny agy's native shell and write tools",
-  );
-  assert.equal(observedLists.length, 2);
-  assert.deepEqual(observedLists[0], observedLists[1]);
-  assert.equal(forbiddenLaunches.length, 0, `unexpected launch/API use: ${forbiddenLaunches.join(", ")}`);
-  assert.ok(simulatedLaunches.every((launch) => launch.command === "agy"));
-  console.log("bridge contract verified (synthetic local integration; no agy process or inference launched)");
+    // The deny document must not depend on which Pi tools this session has. The
+    // fixture declares no bash and no write, which is exactly the restricted
+    // allowlist case: a presence-derived document would emit no --settings and
+    // leave agy's native shell reachable under the default approval bypass.
+    const turnLaunch = simulatedLaunches.find((launch) => launch.args.includes("--input-format"));
+    assert.ok(turnLaunch, "no provider turn launch recorded");
+    const settingsAt = turnLaunch.args.indexOf("--settings");
+    assert.ok(settingsAt >= 0, "bridged turn launched without a permission document");
+    const document = JSON.parse(turnLaunch.args[settingsAt + 1] ?? "{}") as {
+      permissions?: { deny?: string[] };
+    };
+    assert.deepEqual(
+      [...(document.permissions?.deny ?? [])].sort(),
+      ["command(*)", "write_file(*)"],
+      "the turn did not deny agy's native shell and write tools",
+    );
+    assert.equal(observedLists.length, 2);
+    assert.deepEqual(observedLists[0], observedLists[1]);
+    assert.equal(forbiddenLaunches.length, 0, `unexpected launch/API use: ${forbiddenLaunches.join(", ")}`);
+    assert.ok(simulatedLaunches.every((launch) => launch.command === "agy"));
+    console.log(`${lean ? "lean " : ""}bridge contract verified (synthetic local integration; no agy process or inference launched)`);
+  }
 } finally {
   controller.abort();
   const cleanupErrors: string[] = [];
@@ -335,6 +375,10 @@ try {
   if (children.size !== 0) cleanupErrors.push(`${children.size} in-memory child fixture(s) remain`);
   for (const stub of stubs.reverse()) stub.restore();
   process.chdir(previousCwd);
+  if (previousHome === undefined) delete process.env.HOME;
+  else process.env.HOME = previousHome;
+  if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+  else process.env.USERPROFILE = previousUserProfile;
   if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
   else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
   await rm(fixtureRoot, { recursive: true, force: true });

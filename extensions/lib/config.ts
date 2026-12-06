@@ -54,6 +54,8 @@ export interface AgyConfig {
    * `--add-dir`. Default `true`. Set `false` to run provider turns plain.
    */
   providerBridge?: boolean;
+  /** Experimental: load a Pi-tool-only agent for stream-json provider turns. */
+  providerLean?: boolean;
 }
 
 export function getDefaultConfigPath(): string {
@@ -128,6 +130,7 @@ export async function loadAgyConfigState(
     // A malformed bridge setting must never silently open new surface.
     config.providerBridge = false;
   }
+  if (typeof record.providerLean === "boolean") config.providerLean = record.providerLean;
   return { config, status: "ok" };
 }
 

@@ -31,6 +31,7 @@
     "test": "node --import ./tests/resolve-hook.mjs --test tests/*.test.ts",
     "test:live": "node --import ./tests/resolve-hook.mjs tests/live-smoke.ts",
     "test:provider": "node --import ./tests/resolve-hook.mjs tests/live-provider.ts",
+    "test:lean-resume": "node --import ./tests/resolve-hook.mjs tests/live-lean-resume.ts",
     "typecheck": "tsc --noEmit --pretty false",
     "pack:check": "npm pack --dry-run --json",
     "test:bridge": "node --import ./tests/resolve-hook.mjs tests/live-bridge.ts",

@@ -5,6 +5,14 @@ reasoning belong in the commit body. Group by release only; themed subsections a
 for releases big enough to need them.
 -->
 
+## Unreleased
+
+- Opt into a smaller Antigravity provider prompt with `providerLean`, with on-demand Pi tool schemas and the same native shell/write restrictions.
+- Polling a slow Pi tool waits for its result for up to 110 seconds, avoiding repeated model calls while it runs.
+- Live provider and bridge checks pick a low-effort model from the current catalog instead of requiring a Flash model.
+- `/agy doctor` distinguishes an unreported denial count from an explicit zero.
+- A resumed turn no longer resends the previous assistant reply when Pi includes a system message.
+
 ## 0.8.6
 
 - A turn that reasons between steps keeps each thought above the reply it produced, instead of one block of thoughts and one of replies.

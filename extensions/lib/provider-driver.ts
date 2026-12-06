@@ -65,6 +65,8 @@ export interface ProviderDriverProfile {
   bridgeTools?: string;
   /** Session-only `--settings` JSON (e.g. denying shadowed built-in tools). */
   settingsJson?: string;
+  /** Private agy home and the staged agent to select; never used for stock turns. */
+  lean?: { home: string; agent: string };
 }
 
 export interface ProviderDriverTurn {
@@ -200,7 +202,7 @@ interface ActiveTurn {
 }
 
 function profileKey(profile: ProviderDriverProfile): string {
-  return `${profile.dir}::${profile.fullModel}::${profile.effort ?? ""}::${profile.skipPermissions ? "skip" : "ask"}::${profile.bridgeDir ?? ""}::${profile.bridgeTools ?? ""}::${profile.imageRoot ?? ""}::${profile.settingsJson ?? ""}`;
+  return `${profile.dir}::${profile.fullModel}::${profile.effort ?? ""}::${profile.skipPermissions ? "skip" : "ask"}::${profile.bridgeDir ?? ""}::${profile.bridgeTools ?? ""}::${profile.imageRoot ?? ""}::${profile.settingsJson ?? ""}::${profile.lean?.home ?? ""}::${profile.lean?.agent ?? ""}`;
 }
 
 export class AgyProviderDriver {
@@ -534,6 +536,7 @@ export class AgyProviderDriver {
       if ((this.profile.imageRoot ?? "") !== (profile.imageRoot ?? "")) return "images-changed";
       if ((this.profile.bridgeTools ?? "") !== (profile.bridgeTools ?? "")) return "tools-changed";
       if ((this.profile.settingsJson ?? "") !== (profile.settingsJson ?? "")) return "settings-changed";
+      if (this.profile.lean?.home !== profile.lean?.home || this.profile.lean?.agent !== profile.lean?.agent) return "lean-profile-changed";
       return "permissions-changed";
     }
     if ((resume ?? undefined) !== this.boundConversationId) return "conversation-changed";
@@ -553,6 +556,10 @@ export class AgyProviderDriver {
   private spawn(profile: ProviderDriverProfile, resume?: string, hint?: ValidatedAgyUsage): void {
     const spawn = getSpawn();
     const args = ["--add-dir", profile.dir, "--model", profile.fullModel];
+    if (profile.lean) {
+      if (!profile.settingsJson) throw new Error("Lean mode requires the provider deny policy.");
+      args.push("--gemini_dir", profile.lean.home, "--agent", profile.lean.agent);
+    }
     if (profile.effort) args.push("--effort", profile.effort);
     if (resume) args.push("--conversation", resume);
     if (profile.skipPermissions) args.push("--dangerously-skip-permissions");

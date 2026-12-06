@@ -22,7 +22,7 @@
  */
 
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { chmod, mkdir, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -35,7 +35,7 @@ import { getDefaultConfigPath } from "./config.js";
 import { truncate } from "./output.js";
 import { loadProviderCatalogCache } from "./provider-catalog-store.js";
 import { isBridgeInputWithinBudget } from "./bridge-input-budget.js";
-import type { BridgeToolDef } from "./provider-tools.js";
+import { LEAN_TOOL_INFO_NAME, type BridgeToolDef } from "./provider-tools.js";
 import { checkAgyUsage, formatAgyUsage } from "./cli.js";
 import {
   FALLBACK_PROVIDER_MODELS,
@@ -61,6 +61,10 @@ export const POLL_TOOL_NAME = "bridge_poll_result";
 export { BUILTIN_BRIDGE_TOOL_NAMES } from "./provider-tools.js";
 /** Async escalation threshold: park requests longer than this early-ack so agy's 180s timeout is avoided. */
 export const DEFAULT_PARK_ESCALATE_MS = 20_000;
+/** Leave headroom under agy’s 180s MCP deadline. */
+const DEFAULT_POLL_WAIT_MS = 110_000;
+const MAX_LEAN_TOOL_INFO_CHARS = 12_000;
+const LEAN_AGENT_NAME = "pi-agy-lean";
 const BRIDGE_MCP_PATH = "/mcp";
 const MAX_BODY_BYTES = 1024 * 1024;
 
@@ -211,10 +215,18 @@ async function sweepStaleBridgeDirs(): Promise<void> {
   }
 }
 
-async function writeBridgeConfig(configDir: string, port: number, token: string): Promise<void> {
-  const configPath = bridgeConfigPath(configDir);
-  await mkdir(path.dirname(configPath), { recursive: true, mode: 0o700 });
-  const config = {
+/** Sweep only after binding the stable port, before this owner stages a home. */
+async function sweepStaleLeanHomes(configDir: string): Promise<void> {
+  const entries = await readdir(configDir, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    if (entry.isDirectory() && /^lean-[a-zA-Z0-9]{6}$/.test(entry.name)) {
+      await rm(path.join(configDir, entry.name), { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+}
+
+function bridgeConfig(port: number, token: string) {
+  return {
     mcpServers: {
       [BRIDGE_MCP_KEY]: {
         serverUrl: `http://127.0.0.1:${port}${BRIDGE_MCP_PATH}`,
@@ -222,11 +234,16 @@ async function writeBridgeConfig(configDir: string, port: number, token: string)
       },
     },
   };
+}
+
+async function writeBridgeConfig(configDir: string, port: number, token: string): Promise<void> {
+  const configPath = bridgeConfigPath(configDir);
+  await mkdir(path.dirname(configPath), { recursive: true, mode: 0o700 });
   // Unique dir per bridge instance: no tmp-name contention, and `wx` fails
   // closed instead of following a planted symlink.
   const tmp = `${configPath}.${process.pid}.tmp`;
   try {
-    await writeFile(tmp, JSON.stringify(config, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+    await writeFile(tmp, JSON.stringify(bridgeConfig(port, token), null, 2) + "\n", { mode: 0o600, flag: "wx" });
     await chmod(tmp, 0o600);
     await rename(tmp, configPath);
   } catch (error) {
@@ -236,6 +253,34 @@ async function writeBridgeConfig(configDir: string, port: number, token: string)
       // Best effort.
     }
     throw error;
+  }
+}
+
+async function stageLeanHome(configDir: string, port: number, token: string): Promise<string> {
+  const appData = path.join(os.homedir(), ".gemini", "antigravity-cli");
+  // Don't launch against an empty home: agy would start an interactive login.
+  const signIn = await stat(path.join(appData, "antigravity-oauth-token")).catch(() => undefined);
+  if (!signIn?.isFile()) throw new Error("Lean mode requires an existing agy sign-in. Run /agy setup first.");
+  const home = await mkdtemp(path.join(configDir, "lean-"));
+  try {
+    const config = path.join(home, "config");
+    const agentDir = path.join(config, "agents", LEAN_AGENT_NAME);
+    await mkdir(agentDir, { recursive: true, mode: 0o700 });
+    await symlink(appData, path.join(home, "antigravity-cli"), "junction");
+    await writeFile(path.join(config, "mcp_config.json"), JSON.stringify(bridgeConfig(port, token)), { flag: "wx", mode: 0o600 });
+    await writeFile(path.join(agentDir, "agent.md"), [
+      "---", `name: ${LEAN_AGENT_NAME}`, "description: Use the active Pi tools", "mainAgent: true",
+      "model: inherit", "subagent: false", "agents: []", "excludeDefaultComponents: true",
+      "inheritCustomizations: false", "mcpServers:", `  - name: ${BRIDGE_MCP_KEY}`, "---", "",
+      `Use call_mcp_tool with ServerName ${BRIDGE_MCP_KEY}, ToolName set to a Pi tool, and Arguments set to its arguments.`,
+      `First look up unfamiliar tools: call ${LEAN_TOOL_INFO_NAME} with {"name":"the MCP tool name"} for its required arguments and schema.`,
+      `When a Pi tool replies STILL RUNNING with a callId, call ${POLL_TOOL_NAME} with that callId until it finishes.`,
+    ].join("\n"), { flag: "wx", mode: 0o600 });
+    return home;
+  } catch {
+    await rm(home, { recursive: true, force: true }).catch(() => undefined);
+    // Avoid surfacing sensitive paths or config contents from staging failures.
+    throw new Error("Couldn't stage the private agy lean home; refusing to run without it.");
   }
 }
 
@@ -256,8 +301,10 @@ export interface McpBridgeHandle {
   /** Local server URL (debugging only; agy reads it from the config file). */
   url: string;
   stop: () => Promise<void>;
+  /** Stage a private agy home containing just this bridge and the lean agent. */
+  stageLeanHome: () => Promise<{ home: string; agent: string }>;
   /** Replace the bridged Pi-tool catalog (refreshed per turn). */
-  setTools: (tools: BridgeToolDef[]) => void;
+  setTools: (tools: BridgeToolDef[], options?: { lean?: boolean }) => void;
   /** Parked-call handler: return true to hold the MCP response open. */
   setParkHandler: (handler: BridgeParkHandler | undefined) => void;
   /** Deliver a Pi tool result to a parked call. False when unknown. */
@@ -269,7 +316,7 @@ export interface McpBridgeHandle {
   /** Close sessions idle past `sessionIdleMs`; also runs on a timer unless `idleSweep: "manual"`. */
   reapIdleSessions: () => Promise<void>;
   /** Point-in-time description for status surfaces. */
-  describe: () => { configDir: string; url: string; toolCount: number; pendingResults: number; listening: boolean };
+  describe: () => { configDir: string; url: string; toolCount: number; pendingResults: number; waitingPolls: number; listening: boolean };
 }
 
 export interface BridgePark {
@@ -293,6 +340,7 @@ interface CatalogCache {
 
 export interface StartMcpBridgeOptions {
   escalateAfterMs?: number;
+  pollWaitMs?: number;
   sessionCap?: number;
   sessionIdleMs?: number;
   /**
@@ -314,13 +362,15 @@ export async function startMcpBridge(
 ): Promise<McpBridgeHandle | undefined> {
   const token = randomBytes(32).toString("hex");
   const escalateAfterMs = options?.escalateAfterMs ?? DEFAULT_PARK_ESCALATE_MS;
+  const pollWaitMs = options?.pollWaitMs ?? DEFAULT_POLL_WAIT_MS;
   let catalogCache: CatalogCache | undefined;
   let bridgedTools: BridgeToolDef[] = [];
+  let leanDiscovery = false;
   let parkHandler: BridgeParkHandler | undefined;
   const parks = new Map<string, (result: BridgeToolResult) => void>();
   const escalations = new Map<
     string,
-    { name: string; state: "running" | "done" | "failed"; result?: BridgeToolResult; reason?: string }
+    { name: string; result?: BridgeToolResult; wakePoll?: () => void }
   >();
 
   interface BridgeSession {
@@ -345,6 +395,11 @@ export async function startMcpBridge(
     const skills = scanSkills(dir);
     return {
       tools: [
+        ...(leanDiscovery ? [{
+          name: LEAN_TOOL_INFO_NAME,
+          description: "Return the exact argument schema for one active Pi tool by its MCP name. Does not execute the tool.",
+          inputSchema: { type: "object", properties: { name: { type: "string" } }, required: ["name"] },
+        }] : []),
         ...bridgedTools.map((tool) => ({
           name: tool.name,
           description: `${tool.description} (Pi tool: runs with Pi permissions and review. Long calls over 20s report STILL RUNNING; fetch via ${POLL_TOOL_NAME}.)`,
@@ -396,7 +451,7 @@ export async function startMcpBridge(
         {
           name: POLL_TOOL_NAME,
           description:
-            "Poll the result of a long-running bridged Pi tool call that returned STILL RUNNING.",
+            "Wait briefly for the result of a bridged Pi tool call that returned STILL RUNNING.",
           inputSchema: {
             type: "object",
             properties: {
@@ -409,10 +464,19 @@ export async function startMcpBridge(
     };
   });
 
-  mcp.setToolCallHandler(async (request) => {
+  mcp.setToolCallHandler(async (request, signal) => {
     try {
       const name = request.params.name;
       const args = (request.params.arguments ?? {}) as Record<string, unknown>;
+      if (leanDiscovery && name === LEAN_TOOL_INFO_NAME) {
+        const target = stringArg(args.name);
+        if (!target) return toolText("A Pi tool name is required.", true);
+        const tool = bridgedTools.find((tool) => tool.name === target);
+        if (!tool) return toolText("No active Pi tool with that MCP name.", true);
+        const info = JSON.stringify({ name: tool.name, description: tool.description, inputSchema: tool.inputSchema });
+        if (info.length > MAX_LEAN_TOOL_INFO_CHARS) return toolText("The tool schema is too large for lean lookup.", true);
+        return toolText(info);
+      }
       if (name === "agy_sessions_list") {
         // Constrain overrides to the bound workspace: session summaries
         // must not wander across directories on an agent's say-so.
@@ -483,26 +547,34 @@ export async function startMcpBridge(
             true,
           );
         }
-        if (record.state === "running") {
+        if (record.wakePoll) {
+          return toolText(`A poll for callId ${callId} is already waiting.`, true);
+        }
+        if (!record.result) {
+          await new Promise<void>((resolve) => {
+            const wake = () => {
+              clearTimeout(timer);
+              signal.removeEventListener("abort", wake);
+              resolve();
+            };
+            const timer = setTimeout(wake, pollWaitMs);
+            record.wakePoll = wake;
+            signal.addEventListener("abort", wake, { once: true });
+            if (signal.aborted) wake();
+          });
+          record.wakePoll = undefined;
+        }
+        // An abandoned poll must not consume a result that a retry could fetch.
+        if (signal.aborted) return toolText("MCP poll closed.", true);
+        if (!record.result) {
           return toolText(
-            `STILL RUNNING: Pi tool "${record.name}" (callId ${callId}) has not finished yet. Poll again shortly.`,
+            `STILL RUNNING: Pi tool "${record.name}" (callId ${callId}) has not finished yet. Poll again.`,
             false,
           );
         }
-        if (record.state === "failed") {
-          escalations.delete(callId);
-          return toolText(
-            `Error: Pi tool "${record.name}" failed: ${record.reason ?? "unknown failure"}`,
-            true,
-          );
-        }
-        // Delivered done result; clean up escalation entry.
+        // A terminal result is delivered once, even if the original park was discarded.
         escalations.delete(callId);
-        const result = record.result;
-        return {
-          content: [{ type: "text" as const, text: boundedResultText(result?.text ?? "(no output)") }],
-          ...(result?.isError ? { isError: true as const } : {}),
-        };
+        return toolText(boundedResultText(record.result.text), record.result.isError);
       }
       const bridged = bridgedTools.find((tool) => tool.name === name);
       if (bridged) {
@@ -525,8 +597,8 @@ export async function startMcpBridge(
             if (didEscalate) {
               const record = escalations.get(callId);
               if (record) {
-                record.state = "done";
                 record.result = res;
+                record.wakePoll?.();
               }
             } else {
               resolve(res);
@@ -554,7 +626,7 @@ export async function startMcpBridge(
           // settle the MCP request with STILL RUNNING so agy avoids its 180s timeout.
           escalateTimer = setTimeout(() => {
             didEscalate = true;
-            escalations.set(callId, { name: bridged.piName, state: "running" });
+            escalations.set(callId, { name: bridged.piName });
             resolve({
               text: [
                 `STILL RUNNING: the Pi tool "${bridged.piName}" has not finished yet.`,
@@ -586,6 +658,7 @@ export async function startMcpBridge(
     return mcp;
   };
 
+  let leanHome: Promise<string> | undefined;
   let stopping = false;
   const sessionCap = Number.isFinite(options?.sessionCap) && (options?.sessionCap ?? 16) > 0 ? Math.floor(options?.sessionCap ?? 16) : 16;
   const sessionIdleMs = Number.isFinite(options?.sessionIdleMs) && (options?.sessionIdleMs ?? 300_000) > 0 ? options?.sessionIdleMs ?? 300_000 : 300_000;
@@ -600,11 +673,6 @@ export async function startMcpBridge(
       const resolve = parks.get(callId);
       parks.delete(callId);
       resolve?.({ text: "MCP session closed.", isError: true });
-      const escalation = escalations.get(callId);
-      if (escalation?.state === "running") {
-        escalation.state = "failed";
-        escalation.reason = "MCP session closed.";
-      }
     }
     await session.transport.close().catch(() => undefined);
     await session.mcp.close().catch(() => undefined);
@@ -712,12 +780,6 @@ export async function startMcpBridge(
   });
 
   const failAllParks = (message: string): void => {
-    for (const [callId, rec] of escalations) {
-      if (rec.state === "running") {
-        rec.state = "failed";
-        rec.reason = message;
-      }
-    }
     if (parks.size === 0) return;
     const pending = [...parks.entries()];
     parks.clear();
@@ -741,13 +803,6 @@ export async function startMcpBridge(
       parkOwners.delete(callId);
       owner.parks = Math.max(0, owner.parks - 1);
       owner.last = Date.now();
-    }
-    const esc = escalations.get(callId);
-    if (esc && esc.state === "running") {
-      esc.state = "done";
-      esc.result = result;
-      parks.delete(callId);
-      return true;
     }
     const resolve = parks.get(callId);
     if (!resolve) return false;
@@ -797,6 +852,7 @@ export async function startMcpBridge(
       new Promise<void>((resolve) => http.close(() => resolve())),
       new Promise<void>((resolve) => setTimeout(resolve, 2000)),
     ]);
+    await leanHome?.catch(() => undefined);
     try {
       await rm(configDir, { recursive: true, force: true });
     } catch {
@@ -819,9 +875,10 @@ export async function startMcpBridge(
 
   try {
     await sweepStaleBridgeDirs();
+    const stableDir = stableBridgeConfigDir(dir);
     try {
       await bind(preferredBridgePort(dir));
-      configDir = stableBridgeConfigDir(dir);
+      configDir = stableDir;
     } catch {
       // Preferred port is taken (another live session for this workspace) or
       // unusable: keep the collision-proof per-process dir instead. The path
@@ -832,21 +889,41 @@ export async function startMcpBridge(
     const address = http.address();
     const port = typeof address === "object" && address ? address.port : 0;
     if (!port) throw new Error("bridge bound no port");
+    if (configDir === stableDir) await sweepStaleLeanHomes(configDir);
     await writeBridgeConfig(configDir, port, token);
     bound.port = port;
     return {
       configDir,
       url: `http://127.0.0.1:${port}${BRIDGE_MCP_PATH}`,
       stop,
-      describe: () => ({
-        configDir,
-        url: `http://127.0.0.1:${port}${BRIDGE_MCP_PATH}`,
-        toolCount: bridgedTools.length + BUILTIN_TOOL_COUNT,
-        pendingResults: escalations.size,
-        listening: http.listening,
-      }),
-      setTools: (tools: BridgeToolDef[]) => {
+      stageLeanHome: () => {
+        if (stopping) return Promise.reject(new Error("The Pi bridge is stopping."));
+        leanHome ??= stageLeanHome(configDir, port, token).catch((error) => {
+          leanHome = undefined;
+          throw error;
+        });
+        return leanHome.then((home) => {
+          if (stopping) throw new Error("The Pi bridge is stopping.");
+          return { home, agent: LEAN_AGENT_NAME };
+        });
+      },
+      describe: () => {
+        let waitingPolls = 0;
+        for (const record of escalations.values()) {
+          if (record.wakePoll) waitingPolls += 1;
+        }
+        return {
+          configDir,
+          url: `http://127.0.0.1:${port}${BRIDGE_MCP_PATH}`,
+          toolCount: bridgedTools.length + BUILTIN_TOOL_COUNT + Number(leanDiscovery),
+          pendingResults: escalations.size,
+          waitingPolls,
+          listening: http.listening,
+        };
+      },
+      setTools: (tools, options) => {
         bridgedTools = tools;
+        leanDiscovery = options?.lean === true;
       },
       setParkHandler: (handler: BridgeParkHandler | undefined) => {
         parkHandler = handler;

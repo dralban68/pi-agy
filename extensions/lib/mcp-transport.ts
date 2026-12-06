@@ -83,7 +83,7 @@ export interface CallToolResult {
 }
 
 type ToolListHandler = () => { tools: ToolDefinition[] } | Promise<{ tools: ToolDefinition[] }>;
-type ToolCallHandler = (request: CallToolRequest) => CallToolResult | Promise<CallToolResult>;
+type ToolCallHandler = (request: CallToolRequest, signal: AbortSignal) => CallToolResult | Promise<CallToolResult>;
 
 interface JsonRpcError {
   code: number;
@@ -180,7 +180,7 @@ export class McpServer {
   }
 
   /** Dispatch one JSON-RPC request. Notifications answer `undefined`. */
-  async handle(message: JsonRpcRequest): Promise<Record<string, unknown> | undefined> {
+  async handle(message: JsonRpcRequest, signal: AbortSignal): Promise<Record<string, unknown> | undefined> {
     // A closed session must not run tools: the batch that was already being
     // dispatched when DELETE arrived is still holding resolved messages.
     if (this.closed) throw new Error("server is closed");
@@ -232,7 +232,7 @@ export class McpServer {
                 ? (args as Record<string, unknown>)
                 : {},
           },
-        });
+        }, signal);
         return reply(result);
       }
       default:
@@ -264,6 +264,7 @@ export class StreamableHTTPServerTransport {
   private readonly onsessioninitialized?: (sessionId: string) => void;
   private readonly onsessionclosed?: (sessionId?: string) => void;
   private server?: McpServer;
+  private readonly pendingRequests = new Set<AbortController>();
   private closed = false;
 
   constructor(options?: StreamableHTTPServerTransportOptions) {
@@ -280,6 +281,7 @@ export class StreamableHTTPServerTransport {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    for (const request of this.pendingRequests) request.abort();
     // Callbacks run while `sessionId` is still set: the bridge removes the
     // session from its map by that id, and clearing it first left a closed
     // session occupying a cap slot.
@@ -337,54 +339,65 @@ export class StreamableHTTPServerTransport {
     const responses: Record<string, unknown>[] = [];
     let responseBytes = 0;
     let overBudget = false;
-    for (const message of messages) {
-      // Session state is re-checked per item: a batch can be closed partway
-      // through, and the remaining messages must not dispatch work.
-      if (this.closed) break;
-      if (!this.server) {
-        if (hasId(message)) responses.push(errorResponse(message.id ?? null, { code: INTERNAL_ERROR, message: "server not attached" }));
-        continue;
-      }
-      if (!isValidRequestId(message.id)) {
-        responses.push(
-          errorResponse(null, {
-            code: INVALID_REQUEST,
-            message: "request id must be a string or a number",
-          }),
-        );
-        continue;
-      }
-      if (overBudget) {
-        if (hasId(message)) {
+    if (this.closed || res.destroyed) return;
+    const request = new AbortController();
+    const disconnect = () => request.abort();
+    this.pendingRequests.add(request);
+    res.once("close", disconnect);
+    try {
+      for (const message of messages) {
+        // Session state is re-checked per item: a batch can be closed partway
+        // through, and the remaining messages must not dispatch work.
+        if (request.signal.aborted) break;
+        if (!this.server) {
+          if (hasId(message)) responses.push(errorResponse(message.id ?? null, { code: INTERNAL_ERROR, message: "server not attached" }));
+          continue;
+        }
+        if (!isValidRequestId(message.id)) {
           responses.push(
-            errorResponse(message.id ?? null, {
+            errorResponse(null, {
               code: INVALID_REQUEST,
-              message: `batch response exceeds ${MAX_BATCH_RESPONSE_BYTES} bytes`,
+              message: "request id must be a string or a number",
             }),
           );
+          continue;
         }
-        continue;
+        if (overBudget) {
+          if (hasId(message)) {
+            responses.push(
+              errorResponse(message.id ?? null, {
+                code: INVALID_REQUEST,
+                message: `batch response exceeds ${MAX_BATCH_RESPONSE_BYTES} bytes`,
+              }),
+            );
+          }
+          continue;
+        }
+        try {
+          const response = await this.server.handle(message, request.signal);
+          if (response) {
+            responses.push(response);
+            responseBytes += JSON.stringify(response).length;
+            // Checked after the item that spent the budget, so the reply that
+            // crossed the line is still delivered whole rather than truncated.
+            if (responseBytes >= MAX_BATCH_RESPONSE_BYTES) overBudget = true;
+          }
+        } catch (error) {
+          if (hasId(message)) {
+            responses.push(
+              errorResponse(message.id ?? null, {
+                code: INTERNAL_ERROR,
+                message: error instanceof Error ? error.message : "internal error",
+              }),
+            );
+          }
+        }
       }
-      try {
-        const response = await this.server.handle(message);
-        if (response) {
-          responses.push(response);
-          responseBytes += JSON.stringify(response).length;
-          // Checked after the item that spent the budget, so the reply that
-          // crossed the line is still delivered whole rather than truncated.
-          if (responseBytes >= MAX_BATCH_RESPONSE_BYTES) overBudget = true;
-        }
-      } catch (error) {
-        if (hasId(message)) {
-          responses.push(
-            errorResponse(message.id ?? null, {
-              code: INTERNAL_ERROR,
-              message: error instanceof Error ? error.message : "internal error",
-            }),
-          );
-        }
-      }
+    } finally {
+      res.off("close", disconnect);
+      this.pendingRequests.delete(request);
     }
+    if (res.destroyed) return;
 
     if (responses.length === 0) {
       // Notifications only: the spec wants an empty 202.

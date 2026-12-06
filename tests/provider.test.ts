@@ -680,6 +680,72 @@ describe("provider streamSimple", () => {
     });
   });
 
+  it("resumes within lean mode after restart but never resumes across a mode switch", async () => {
+    await withIsolatedAgentDir(async () => {
+      const config = path.join(process.env.PI_CODING_AGENT_DIR!, "agy-config.json");
+      const dir = await mkdtemp(path.join(os.tmpdir(), "pi-agy-lean-resume-"));
+      const factory = createRecordingFactory();
+      const requests: ProviderTurnRequest[] = [];
+      const runner = makeStaticRunner(async (request) => {
+        requests.push(request);
+        return {
+          text: `reply-${requests.length}`, truncated: false, activity: [],
+          conversationId: request.resumeConversationId ?? `conversation-${requests.length}`,
+        };
+      });
+      const create = () => createAgyStreamSimple(factory, { entries: [...TEST_CATALOG], dir, runner });
+      const model = { id: "gemini-3-8-flash" };
+      const history: ProviderTranscriptMessage[] = [];
+      const converse = async (handler: ReturnType<typeof create>, question: string) => {
+        const start = factory.events.length;
+        history.push(userMessage(question));
+        handler(model, [{ role: "system", content: "Pi system frame" }, ...history]);
+        await waitForStreamEnd(factory, start);
+        const done = factory.events.slice(start).find((event) => event.type === "done");
+        assert.ok(done, "turn did not finish");
+        history.push(done.message as ProviderTranscriptMessage);
+      };
+      try {
+        await writeFile(config, '{"providerLean":true}');
+        await converse(create(), "first lean turn");
+        const restarted = create();
+        await converse(restarted, "second lean turn after restart");
+        await writeFile(config, '{"providerLean":false}');
+        await converse(restarted, "switch to stock in the same process");
+        await writeFile(config, '{"providerLean":true}');
+        await converse(create(), "switch to lean after restart");
+        assert.deepEqual(requests.map((request) => [request.lean, request.resumeConversationId]), [
+          [true, undefined], [true, "conversation-1"], [false, undefined], [true, undefined],
+        ]);
+        assert.equal(requests[1].prompt, "second lean turn after restart");
+        assert.match(requests[2].prompt, /Conversation history/);
+        assert.match(requests[3].prompt, /Conversation history/);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  it("refuses lean mode when the Pi tool bridge is disabled", async () => {
+    await withIsolatedAgentDir(async () => {
+      const config = path.join(process.env.PI_CODING_AGENT_DIR!, "agy-config.json");
+      await writeFile(config, '{"providerLean":true,"providerBridge":false}');
+      const factory = createRecordingFactory();
+      let ran = false;
+      const stream = createAgyStreamSimple(factory, {
+        entries: [...TEST_CATALOG],
+        runner: makeStaticRunner(async () => {
+          ran = true;
+          throw new Error("must not run");
+        }),
+      });
+      stream({ id: "gemini-3-8-flash" }, [userMessage("hello")]);
+      await settleStream(factory);
+      assert.equal(ran, false);
+      assert.match(JSON.stringify(factory.events), /Lean mode requires providerBridge to be enabled/);
+    });
+  });
+
   it("replaces the single streamed draft when the terminal answer corrects it", async () => {
     await withIsolatedAgentDir(async () => {
       const factory = createRecordingFactory();
@@ -933,6 +999,7 @@ describe("provider streamSimple", () => {
             ...(prompts.length === 2
               ? { usage: { input: 5, output: 1, cacheRead: 90, cacheWrite: 0, totalTokens: 96 } }
               : {}),
+            ...(prompts.length === 3 ? { deniedActions: [] } : {}),
             ...(prompts.length === 6 ? { deniedActions: [{ action: "write" }] } : {}),
           };
         }),
@@ -957,13 +1024,14 @@ describe("provider streamSimple", () => {
       assert.deepEqual(getProviderStatus(dir).diagnostics, {
         promptMode: "delta",
         promptFallbackReason: undefined,
-        deniedActions: 0,
+        deniedActions: undefined,
         cacheReadTokens: 90,
       });
       await withFakeAgy("", async () => {
         const report = await runAgyDoctor(dir);
         assert.match(report.text, /last prompt: new messages only \(delta\)/);
         assert.match(report.text, /last turn: 90 cache-read tokens/);
+        assert.match(report.text, /denied-action count not reported/);
       });
 
       // Turn 3: /tree rewind (changed prefix) -> falls back to full prompt
@@ -981,6 +1049,7 @@ describe("provider streamSimple", () => {
         const report = await runAgyDoctor(dir);
         assert.match(report.text, /last prompt: full context \(earlier transcript changed; started fresh\)/);
         assert.doesNotMatch(report.text, /cache-read tokens/);
+        assert.match(report.text, /0 denied action\(s\) reported last turn/);
       });
 
       // Turn 4: replaced assistant reply (same prefix, different assistant content) -> falls back to full prompt

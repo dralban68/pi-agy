@@ -24,7 +24,10 @@ jobs:
       - run: git diff --exit-code
       - run: npm run pack:check
       - name: Bridge contract (isolated, no agy process)
-        run: npm run test:bridge-contract
+        run: |
+          npm run test:bridge-contract
+          npm run test:bridge-contract -- --lean
+          npm run test:bridge-contract -- --lean-missing-auth
       - name: Dependency advisories (high or critical block)
         run: npm audit --audit-level=high
       - name: Registry attestations

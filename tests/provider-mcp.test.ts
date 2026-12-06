@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
 import { AgyProviderDriver } from "../extensions/lib/provider-driver.js";
-import { withTimingFakeAgy, awaitWithWatchdog } from "./timing-helpers.js";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { withTimingFakeAgy, awaitWithWatchdog, nativeSetTimeout } from "./timing-helpers.js";
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, it } from "node:test";
@@ -11,6 +12,8 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import {
   BUILTIN_BRIDGE_TOOL_NAMES,
+  LEAN_RESERVED_TOOL_NAMES,
+  LEAN_TOOL_INFO_NAME,
   projectBridgeTools,
   type ProviderToolSource,
 } from "../extensions/lib/provider-tools.js";
@@ -87,6 +90,39 @@ async function advertisedBuiltinNames(): Promise<string[]> {
 }
 
 describe("bridge tool name reservation", () => {
+  it("provides bounded schema lookup only for the current lean tool catalog", async () => {
+    await withIsolatedAgentDir(async () => {
+      const dir = await mkdtemp(path.join(os.tmpdir(), "pi-agy-mcp-lean-catalog-"));
+      const bridge = await startBridge(dir);
+      const [tool, large, colliding] = projectBridgeTools([
+        { name: "target", description: "Fixture", parameters: { type: "object", required: ["value"], properties: { value: { type: "string", const: "fixture" } } } },
+        { name: "large", parameters: { type: "object", properties: { value: { type: "string", description: "x".repeat(15_000) } } } },
+        { name: LEAN_TOOL_INFO_NAME, parameters: { type: "object", properties: {} } },
+      ], { reserved: LEAN_RESERVED_TOOL_NAMES });
+      assert.notEqual(colliding.name, LEAN_TOOL_INFO_NAME);
+      let parks = 0;
+      bridge.setParkHandler(() => { parks += 1; return false; });
+      bridge.setTools([tool, large, colliding], { lean: true });
+      const client = await connectClient(bridge.url, await readToken(bridge.configDir));
+      const lookup = (name: string) => client.callTool({ name: LEAN_TOOL_INFO_NAME, arguments: { name } }) as Promise<{ content: Array<{ text: string }>; isError?: boolean }>;
+      try {
+        const info = await lookup(tool.name);
+        assert.deepEqual(JSON.parse(info.content[0].text), { name: tool.name, description: tool.description, inputSchema: tool.inputSchema });
+        const tooLarge = await lookup(large.name);
+        assert.equal(tooLarge.isError, true);
+        assert.match(tooLarge.content[0].text, /too large/);
+        bridge.setTools([], { lean: true });
+        assert.match((await lookup(tool.name)).content[0].text, /No active Pi tool/);
+        bridge.setTools([]);
+        assert.match((await lookup(tool.name)).content[0].text, /Unknown tool/);
+        assert.equal(parks, 0, "looking up a tool must never run it");
+      } finally {
+        await client.close();
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+  });
+
   it("keeps the config dir and port stable per workspace, and falls back when taken", async () => {
     const agentDir = await mkdtemp(path.join(os.tmpdir(), "pi-agy-bridge-stable-"));
     const previous = process.env.PI_CODING_AGENT_DIR;
@@ -102,10 +138,25 @@ describe("bridge tool name reservation", () => {
       const firstUrl = first.describe().url;
       await first.stop();
 
+      // Simulate the config directory left behind by a crashed owner.
+      await mkdir(firstDir, { recursive: true });
+      const staleHome = await mkdtemp(path.join(firstDir, "lean-"));
+      const appData = path.join(agentDir, "app-data-fixture");
+      await mkdir(appData);
+      await writeFile(path.join(appData, "keep"), "shared state");
+      await symlink(appData, path.join(staleHome, "antigravity-cli"), "junction");
+      await writeFile(path.join(staleHome, "mcp_config.json"), "expired bridge config");
+      const unrelated = path.join(firstDir, "lean-not-a-staged-home");
+      await mkdir(unrelated);
+
       const second = await startMcpBridge(workspace, { idleSweep: "manual" });
       assert.ok(second);
       assert.equal(second.describe().configDir, firstDir);
       assert.equal(second.describe().url, firstUrl);
+      await assert.rejects(() => stat(staleHome), { code: "ENOENT" });
+      assert.equal(await readFile(path.join(appData, "keep"), "utf8"), "shared state");
+      assert.ok((await stat(unrelated)).isDirectory());
+      const activeHome = await mkdtemp(path.join(firstDir, "lean-"));
 
       // A second live session for the same workspace cannot share the port, so
       // it must not share the config file either.
@@ -113,6 +164,7 @@ describe("bridge tool name reservation", () => {
       assert.ok(third);
       assert.notEqual(third.describe().configDir, firstDir);
       assert.notEqual(third.describe().url, firstUrl);
+      assert.ok((await stat(activeHome)).isDirectory(), "fallback must not sweep the stable owner's home");
       await third.stop();
       await second.stop();
     } finally {
@@ -332,7 +384,7 @@ describe("MCP bridge", () => {
       // Manual sweep: a 60 ms automatic window can close this session between
       // the handshake's requests. The release-on-complete behaviour under test
       // does not need the timer.
-      const handle = await startMcpBridge(dir, { sessionCap: 1, sessionIdleMs: 60, escalateAfterMs: 10, idleSweep: "manual" });
+      const handle = await startMcpBridge(dir, { sessionCap: 1, sessionIdleMs: 60, escalateAfterMs: 10, pollWaitMs: 10, idleSweep: "manual" });
       assert.ok(handle);
       handles.push(handle);
       handle.setTools([{ name: "instant", piName: "instant", description: "Instant", inputSchema: { type: "object" } }]);
@@ -360,7 +412,7 @@ describe("MCP bridge", () => {
   it("keeps a raw HTTP escalated park alive past idle expiry", async () => {
     await withIsolatedAgentDir(async () => {
       const dir = await mkdtemp(path.join(os.tmpdir(), "pi-agy-mcp-dir-"));
-      const handle = await startMcpBridge(dir, { sessionIdleMs: 60, escalateAfterMs: 10, idleSweep: "manual" });
+      const handle = await startMcpBridge(dir, { sessionIdleMs: 60, escalateAfterMs: 10, pollWaitMs: 10, idleSweep: "manual" });
       assert.ok(handle);
       handles.push(handle);
       handle.setTools([{ name: "slow", piName: "slow", description: "Slow", inputSchema: { type: "object" } }]);
@@ -891,7 +943,7 @@ describe("MCP bridge", () => {
     await withIsolatedAgentDir(async () => {
       const dir = await mkdtemp(path.join(os.tmpdir(), "pi-agy-mcp-dir-"));
       // Escalate quickly after 50ms for testing
-      const handle = await startMcpBridge(dir, { escalateAfterMs: 50, sessionIdleMs: 50, idleSweep: "manual" });
+      const handle = await startMcpBridge(dir, { escalateAfterMs: 50, pollWaitMs: 10, sessionIdleMs: 50, idleSweep: "manual" });
       assert.ok(handle);
       handles.push(handle);
       handle.setTools([
@@ -951,6 +1003,113 @@ describe("MCP bridge", () => {
       }
     });
   });
+
+  for (const exit of ["completion", "cancellation", "discard"] as const) {
+    it(`wakes a waiting poll on ${exit}`, async (t) => {
+      await withIsolatedAgentDir(async () => {
+        const dir = await mkdtemp(path.join(os.tmpdir(), "pi-agy-mcp-dir-"));
+        const pollWaitMs = 57_321;
+        let notifyArmed!: () => void;
+        const armed = new Promise<void>((resolve) => { notifyArmed = resolve; });
+        t.mock.method(globalThis, "setTimeout", (fn: () => void, ms: number, ...args: unknown[]) => {
+          if (ms === pollWaitMs) notifyArmed();
+          return nativeSetTimeout(fn, ms, ...args);
+        });
+        const bridge = await startMcpBridge(dir, { escalateAfterMs: 5, pollWaitMs });
+        assert.ok(bridge);
+        handles.push(bridge);
+        bridge.setTools([{ name: "slow", piName: "slow", description: "Slow", inputSchema: { type: "object" } }]);
+        let callId = "";
+        bridge.setParkHandler((park) => { callId = park.callId; return true; });
+        const client = await connectClient(bridge.url, await readToken(bridge.configDir));
+        try {
+          const ack = await client.callTool({ name: "slow", arguments: {} });
+          assert.match(JSON.stringify(ack), /STILL RUNNING/);
+          const pollArgs = { name: "bridge_poll_result", arguments: { callId } };
+          const poll = client.callTool(pollArgs);
+          await awaitWithWatchdog(armed, "poll starts waiting");
+          const duplicate = await awaitWithWatchdog(client.callTool(pollArgs), "duplicate poll returns immediately");
+          assert.equal(duplicate.isError, true);
+          assert.match(JSON.stringify(duplicate), /already waiting/);
+
+          let expected: string;
+          if (exit === "completion") {
+            expected = "tool output";
+            assert.equal(bridge.completePark(callId, { text: expected, isError: false }), true);
+          } else if (exit === "cancellation") {
+            expected = "provider cancelled";
+            bridge.failAllParks(expected);
+          } else {
+            expected = "Pi provider operation completed.";
+            bridge.discardParks([callId]);
+          }
+          const result = await awaitWithWatchdog(poll, "poll wakes before its deadline");
+          assert.equal(result.isError, exit === "completion" ? undefined : true);
+          assert.deepEqual(result.content, [{ type: "text", text: expected }]);
+          assert.match(JSON.stringify(await client.callTool(pollArgs)), /no escalated bridge call/);
+        } finally {
+          await client.close();
+          await rm(dir, { recursive: true, force: true });
+        }
+      });
+    });
+  }
+
+  for (const closure of ["disconnect", "session DELETE"] as const) {
+    it(`preserves the tool result after a waiting poll ends by ${closure}`, async () => {
+      await withIsolatedAgentDir(async () => {
+        const dir = await mkdtemp(path.join(os.tmpdir(), "pi-agy-mcp-dir-"));
+        const bridge = await startMcpBridge(dir, { escalateAfterMs: 5 });
+        assert.ok(bridge);
+        handles.push(bridge);
+        bridge.setTools([{ name: "slow", piName: "slow", description: "Slow", inputSchema: { type: "object" } }]);
+        let callId = "";
+        bridge.setParkHandler((park) => { callId = park.callId; return true; });
+        const token = await readToken(bridge.configDir);
+        const owner = await connectClient(bridge.url, token);
+        const controller = new AbortController();
+        const waitForPolls = async (count: number) => {
+          const deadline = AbortSignal.timeout(3_000);
+          while (bridge.describe().waitingPolls !== count) await delay(5, undefined, { signal: deadline });
+        };
+        try {
+          assert.match(JSON.stringify(await owner.callTool({ name: "slow", arguments: {} })), /STILL RUNNING/);
+          const headers = { "content-type": "application/json", accept: "application/json, text/event-stream", [BRIDGE_TOKEN_HEADER]: token };
+          const init = await fetch(bridge.url, { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }) });
+          assert.equal(init.status, 200);
+          await init.arrayBuffer();
+          const sessionId = init.headers.get("mcp-session-id");
+          assert.ok(sessionId);
+          const pollHeaders = { ...headers, "mcp-session-id": sessionId };
+          const pollArgs = { name: "bridge_poll_result", arguments: { callId } };
+          const poll = fetch(bridge.url, {
+            method: "POST", headers: pollHeaders, signal: controller.signal,
+            body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: pollArgs }),
+          }).then((response) => response.text());
+          void poll.catch(() => undefined);
+          await waitForPolls(1);
+          if (closure === "disconnect") {
+            controller.abort();
+            await assert.rejects(poll, { name: "AbortError" });
+          } else {
+            const deletion = await fetch(bridge.url, { method: "DELETE", headers: pollHeaders });
+            assert.equal(deletion.status, 200);
+            await deletion.arrayBuffer();
+            assert.match(await awaitWithWatchdog(poll, "closed session poll settles"), /MCP poll closed/);
+          }
+          await waitForPolls(0);
+          assert.ok(bridge.completePark(callId, { text: "kept result", isError: false }));
+          const result = await owner.callTool(pollArgs);
+          assert.deepEqual(result.content, [{ type: "text", text: "kept result" }]);
+          assert.match(JSON.stringify(await owner.callTool(pollArgs)), /no escalated bridge call/);
+        } finally {
+          controller.abort();
+          await owner.close();
+          await rm(dir, { recursive: true, force: true });
+        }
+      });
+    });
+  }
 
   it("removes its config dir on stop", async () => {
     await withIsolatedAgentDir(async () => {

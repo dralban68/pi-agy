@@ -405,6 +405,21 @@ describe("stream parser", () => {
     ]);
   });
 
+  it("distinguishes an omitted denial count from an explicitly empty report", () => {
+    const seed = { response: "" };
+    const deniedText = "Permission denied. Matches user-configured deny rule.";
+    const withoutReport = accumulateRunResult({
+      step_update: { state: "ERROR", tool_name: "run_command", tool_info: { error: { message: deniedText } } },
+      result: { status: "SUCCESS", response: deniedText },
+    }, seed);
+    assert.equal(withoutReport.denied_actions, undefined);
+    assert.equal(accumulateRunResult({ result: { denied_actions: [{ action: 42 }] } }, seed).denied_actions, undefined);
+    assert.deepEqual(accumulateRunResult({ result: { denied_actions: [] } }, seed).denied_actions, []);
+    assert.deepEqual(finalizeRunResult('{"status":"SUCCESS","denied_actions":[]}', seed).denied_actions, []);
+    const earlier = accumulateRunResult({ denied_actions: [{ action: "write_file" }] }, seed);
+    assert.deepEqual(accumulateRunResult({ result: { denied_actions: [] } }, earlier).denied_actions, [{ action: "write_file" }]);
+  });
+
   it("fails closed on malformed status while ignoring other malformed result fields", () => {
     const line = parseStreamLine(
       JSON.stringify({
