@@ -5,7 +5,7 @@ reasoning belong in the commit body. Group by release only; themed subsections a
 for releases big enough to need them.
 -->
 
-## Unreleased
+## 0.10.1
 
 - A turn with an unusable Pi tool bridge runs on agy’s own file and shell tools and reports the degradation after the answer, instead of refusing the turn.
 - `/agy doctor` and `/agy bridge` name a bridge that is listening but cannot advertise its built-in tools, instead of showing an ambiguous empty count.
