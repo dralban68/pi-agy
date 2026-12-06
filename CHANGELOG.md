@@ -5,7 +5,7 @@ reasoning belong in the commit body. Group by release only; themed subsections a
 for releases big enough to need them.
 -->
 
-## Unreleased
+## 0.10.0
 
 - With `skipPermissions` off, accept-edits delegation now applies explicit deny rules to agy’s native shell and file-write tools.
 - A no-bypass run and a bridged provider turn keep your own `permissions` rules; agy replaces that whole block with the session document, so the rules are now re-sent alongside pi-agy’s two deny rules.
