@@ -9,7 +9,7 @@ import {
   isAgyQuotaExhausted,
   type AgyUsageSnapshot,
 } from "./cli.js";
-import { getDefaultConfigPath, loadAgyConfigState } from "./config.js";
+import { getDefaultConfigPath, loadAgyConfigState, readAgyConfigFile } from "./config.js";
 import { inspectAgyModelRoster } from "./inspect.js";
 import { getProviderCatalogProvenance } from "./provider-catalog-store.js";
 import { parseProviderCatalog, slugifyProviderId } from "./provider-models.js";
@@ -264,7 +264,7 @@ function quotaCheck(snapshot: AgyUsageSnapshot | undefined): AgyDoctorCheck {
 async function configCheck(signal?: AbortSignal): Promise<AgyDoctorCheck> {
   const configPath = getDefaultConfigPath();
   try {
-    const raw = await readFile(configPath, { encoding: "utf8", signal });
+    const { text: raw } = await readAgyConfigFile(configPath, signal);
     const parsed: unknown = JSON.parse(raw);
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
       return { name: "Config", status: "warn", detail: `${configPath} is not a JSON object` };
@@ -292,6 +292,16 @@ async function configCheck(signal?: AbortSignal): Promise<AgyDoctorCheck> {
     if ("skipPermissions" in record && typeof record.skipPermissions !== "boolean") {
       invalid.push("skipPermissions must be boolean (fails closed)");
     }
+    const invalidBridge = "providerBridge" in record && typeof record.providerBridge !== "boolean";
+    if (invalidBridge) invalid.push("providerBridge must be boolean (fails closed)");
+    if ("providerLean" in record && typeof record.providerLean !== "boolean") {
+      invalid.push("providerLean must be boolean");
+    }
+    const bridgeOff = record.providerBridge === false || invalidBridge;
+    const lean = record.providerLean === true;
+    if (lean && bridgeOff) {
+      invalid.push("providerLean requires providerBridge; run /agy bridge on or /agy lean off");
+    }
     const model = validModel
       ? rawModel
       : typeof record.defaultModelCommand === "string" && record.defaultModelCommand.trim()
@@ -309,7 +319,7 @@ async function configCheck(signal?: AbortSignal): Promise<AgyDoctorCheck> {
       status: invalid.length ? "warn" : "ok",
       detail: invalid.length
         ? `${configPath} · ${invalid.join("; ")}`
-        : `${configPath} · default ${model} · ${permissions}`,
+        : `${configPath} · default ${model} · ${permissions} · provider bridge ${bridgeOff ? "off" : "on"} · lean ${lean ? "on" : "off"}`,
     };
   } catch (error) {
     throwIfCancelled(signal);
@@ -389,7 +399,7 @@ async function providerCheck(cwd: string, signal?: AbortSignal): Promise<AgyDoct
     const status = getProviderStatus(cwd);
     // The Config check owns config errors; a bad file must not hide runtime state.
     const bridgeSetting = await loadAgyConfigState(undefined, signal).then(
-      (loaded) => (loaded.status === "unreadable" ? ("unreadable" as const) : loaded.config.providerBridge),
+      (loaded) => loaded.status === "unreadable" ? ("unreadable" as const) : loaded.bridgePolicy,
       () => "unreadable" as const,
     );
     throwIfCancelled(signal);
@@ -405,13 +415,14 @@ async function providerCheck(cwd: string, signal?: AbortSignal): Promise<AgyDoct
     } else {
       parts.push("driver idle (no provider turns yet)");
     }
-    const bridgeEnabled = bridgeSetting !== false;
     parts.push(bridgeSetting === "unreadable"
       ? "bridge state unknown (config unreadable)"
+      : bridgeSetting === "invalid"
+      ? "bridge state unknown (providerBridge must be boolean)"
+      : bridgeSetting === "disabled"
+      ? "bridge disabled by configuration"
       : status.bridgeFailure
       ? `bridge failed: ${status.bridgeFailure}`
-      : !bridgeEnabled
-      ? "bridge disabled by configuration"
       : status.bridge?.listening
         ? `bridge listening (${status.bridge.toolCount} tools${status.bridge.pendingResults ? `, ${status.bridge.pendingResults} pending` : ""})`
         : status.bridge

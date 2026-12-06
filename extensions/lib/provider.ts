@@ -14,7 +14,7 @@
 import { randomBytes } from "node:crypto";
 import * as path from "node:path";
 
-import { loadAgyConfig } from "./config.js";
+import { loadAgyConfigState } from "./config.js";
 import {
   BUILTIN_BRIDGE_TOOL_NAMES,
   LEAN_RESERVED_TOOL_NAMES,
@@ -63,15 +63,14 @@ import { withDirLock } from "./lock.js";
 import type { McpBridgeHandle } from "./provider-mcp.js";
 import type { BridgeToolDef } from "./provider-tools.js";
 import {
-  anchorUsageSnapshot,
   getSession,
-  normalizeTranscriptAnchor,
   saveSession,
-  snapshotFromAnchor,
   type AgySessionRecord,
-  type TranscriptAnchor,
 } from "./sessions.js";
 import { AgyProviderDriver, PROVIDER_TURN_TIMEOUT_MS } from "./provider-driver.js";
+import { recentProviderQuota } from "./provider-quota.js";
+import { anchorForTurn, planProviderResume, transcriptAnchor, type ConversationSyncState, type ProviderResumeBinding } from "./provider-resume.js";
+export { transcriptContinuesConversation } from "./provider-resume.js";
 import type { AgySubagentSummary } from "./subagents.js";
 import type { NormalizedProviderUsage, ValidatedAgyUsage } from "./provider-usage.js";
 export {
@@ -144,6 +143,8 @@ export interface ProviderTurnRequest {
   usageBaseline?: ValidatedAgyUsage;
   skipPermissions: boolean;
   lean?: boolean;
+  /** The bridge setting used to prepare the prompt, when planned by the stream. */
+  plannedBridgeEnabled?: boolean;
   /** Pi tools projected for this turn (refreshed per turn). */
   bridgedTools: BridgeToolDef[];
   callbacks?: ProviderTurnCallbacks;
@@ -220,23 +221,28 @@ export interface ProviderTurnResult {
  */
 export function getProviderRunner(dir: string): ProviderTurnRunner {
   const key = path.resolve(dir);
-  const existing = providerRunners.get(key);
-  if (existing) return existing;
+  const workspace = ensureProviderWorkspace(key);
+  if (workspace.runner) return workspace.runner;
   const driver = getProviderDriver(dir);
   interface Operation extends ProviderTurnOwnership {
+    driverOwner: symbol;
     failure?: Error;
     parks: Set<string>;
     bridge?: McpBridgeHandle;
+    detachBridgeRetirement?: () => void;
   }
   let operation: Operation | undefined;
   const release = (owned: Operation, error: Error): void => {
     owned.failure ??= error;
+    owned.detachBridgeRetirement?.();
     if (operation === owned) operation = undefined;
     owned.bridge?.discardParks(owned.parks);
     owned.parks.clear();
-    const stale = suspendedByDir.get(key);
-    if (stale?.ownership === owned) {
-      suspendedByDir.delete(key);
+    const current = providerWorkspaces.get(key);
+    const stale = current?.suspended;
+    if (current && stale?.ownership === owned) {
+      delete current.suspended;
+      pruneProviderWorkspace(key, current);
       void runImageCleanups(stale.imageCleanups);
     }
   };
@@ -255,6 +261,7 @@ export function getProviderRunner(dir: string): ProviderTurnRunner {
         // so the workspace lock alone cannot protect this operation's catalog.
         if (operation) throw new Error("another agy turn owns this driver (running or suspended awaiting Pi tools)");
         const owned: Operation = {
+          driverOwner: Symbol(),
           parks: new Set(),
           assertValid: () => { if (owned.failure) throw owned.failure; },
         };
@@ -262,13 +269,23 @@ export function getProviderRunner(dir: string): ProviderTurnRunner {
         try {
           const waited = Date.now() - lockStart;
           const remaining = Math.max(5_000, request.timeoutMs - waited);
-          const bridge = await ensureProviderBridge(request.dir).catch(() => undefined);
-          const guardError = bridgeGuardError({
-            dir: request.dir,
-            bridgeFailure: bridge ? undefined : providerBridgeFailure(request.dir),
-            skipPermissions: request.skipPermissions,
-          });
-          if (guardError) throw new Error(guardError);
+          const config = await loadProviderConfig(request.signal);
+          if (request.plannedBridgeEnabled !== undefined &&
+              (request.plannedBridgeEnabled !== config.bridgeEnabled || (request.lean === true) !== config.lean)) {
+            throw new Error("The agy provider profile changed while preparing the turn. Retry the turn.");
+          }
+          if (providerWorkspaces.get(key)?.runner !== runner) throw new Error("agy provider driver was closed");
+          const bridgeKey = path.resolve(request.dir);
+          const bridgeState = config.bridgeEnabled ? await ensureProviderBridge(bridgeKey, request.dir) : undefined;
+          if (bridgeState?.kind === "failed") {
+            const guardError = bridgeGuardError({
+              dir: request.dir,
+              bridgeFailure: bridgeState.reason,
+              skipPermissions: request.skipPermissions,
+            });
+            if (guardError) throw new Error(guardError);
+          }
+          const bridge = bridgeState?.kind === "ready" ? bridgeState.handle : undefined;
           if (request.lean && !bridge) throw new Error("Lean mode requires a running Pi tool bridge.");
           owned.bridge = bridge;
           const lean = request.lean ? await bridge!.stageLeanHome() : undefined;
@@ -276,6 +293,10 @@ export function getProviderRunner(dir: string): ProviderTurnRunner {
           // attachments, never another workspace's.
           const imageRoot = await ensureImageStagingRoot(request.dir).catch(() => undefined);
           owned.assertValid();
+          if (providerWorkspaces.get(key)?.runner !== runner) throw new Error("agy provider driver was closed");
+          if (bridgeState && providerWorkspaces.get(bridgeKey)?.bridge?.state !== bridgeState) {
+            throw bridgeResetError();
+          }
           const fingerprint = bridgeToolsFingerprint(request.bridgedTools);
           driver.onParksOrphaned = (message) => {
             bridge?.failAllParks(message);
@@ -293,16 +314,34 @@ export function getProviderRunner(dir: string): ProviderTurnRunner {
               return accepted;
             });
           }
+          let turnSignal = request.signal;
+          if (bridgeState?.kind === "ready") {
+            const retirement = new AbortController();
+            turnSignal = AbortSignal.any([request.signal, retirement.signal]);
+            const retireTurn = () => {
+              const error = new Error("The Pi tool bridge was reset during the provider turn. Retry the turn.");
+              driver.cancelSuspended(error.message, owned.driverOwner);
+              // Also prevent a submitted turn that has not entered the driver yet.
+              retirement.abort();
+              release(owned, error);
+            };
+            bridgeState.retireTurn = retireTurn;
+            owned.detachBridgeRetirement = () => {
+              if (bridgeState.retireTurn === retireTurn) delete bridgeState.retireTurn;
+              delete owned.detachBridgeRetirement;
+            };
+          }
           const end = await driver.turn({
             dir: request.dir, fullModel: request.fullModel, effort: request.effort,
             skipPermissions: request.skipPermissions, bridgeDir: lean ? undefined : bridge?.configDir,
+            bridgeInstance: bridgeState?.kind === "ready" ? bridgeState.instance : undefined,
             lean,
             bridgeTools: bridge ? fingerprint : undefined, imageRoot,
             settingsJson: bridge ? buildProviderPermissionSettings() : undefined,
           }, {
             prompt: request.prompt, resumeConversationId: request.resumeConversationId,
             usageBaseline: request.usageBaseline,
-            signal: request.signal, timeoutMs: remaining,
+            owner: owned.driverOwner, signal: turnSignal, timeoutMs: remaining,
             onText: request.callbacks?.onText, onThinking: request.callbacks?.onThinking,
             onActivity: request.callbacks?.onActivity,
           });
@@ -342,12 +381,12 @@ export function getProviderRunner(dir: string): ProviderTurnRunner {
     cancel: (ownership) => {
       const owned = operation;
       if (!owned || (ownership && ownership !== owned)) return;
-      driver.cancelSuspended("agy provider turn was cancelled");
+      driver.cancelSuspended("agy provider turn was cancelled", owned.driverOwner);
       owned.bridge?.failAllParks("agy provider turn was cancelled");
       release(owned, new Error("agy provider turn was cancelled"));
     },
   };
-  providerRunners.set(key, runner);
+  workspace.runner = runner;
   return runner;
 }
 
@@ -390,11 +429,6 @@ function applyNormalizedUsage(
   }
 }
 
-/**
- * Driver registry: one persistent agy process per working directory, shared
- * across turns. Reset via closeProviderDrivers() (session shutdown, tests).
- */
-const providerDrivers = new Map<string, AgyProviderDriver>();
 interface ProviderDiagnostics {
   promptMode?: "full" | "delta";
   promptFallbackReason?: string;
@@ -406,59 +440,88 @@ interface ProviderDiagnostics {
   deniedActions?: number;
 }
 
-const providerDiagnostics = new Map<string, ProviderDiagnostics>();
+/** Runtime startup result, separate from the current configured bridge policy. */
+type ProviderBridgeState =
+  | { kind: "ready"; handle: McpBridgeHandle; instance: symbol; retireTurn?: () => void }
+  | { kind: "failed"; reason: string };
+
+/** Owns the startup promise; passive status reads only the published result. */
+interface ProviderBridgeStartup {
+  ready: Promise<ProviderBridgeState>;
+  state?: ProviderBridgeState;
+}
+
+interface ProviderWorkspace {
+  driver?: AgyProviderDriver;
+  runner?: ProviderTurnRunner;
+  bridge?: ProviderBridgeStartup;
+  diagnostics?: ProviderDiagnostics;
+  /** Owned by the operation awaiting the matching Pi tool results. */
+  suspended?: SuspendedTurn;
+}
+
+// Resolve spelling variants (./, ../) before lookup. Symlink aliases remain
+// separate provider workspaces; the directory lock owns full canonicalization.
+const providerWorkspaces = new Map<string, ProviderWorkspace>();
+let bridgeReset: Promise<void> | undefined;
+
+function ensureProviderWorkspace(key: string): ProviderWorkspace {
+  let workspace = providerWorkspaces.get(key);
+  if (!workspace) {
+    workspace = {};
+    providerWorkspaces.set(key, workspace);
+  }
+  return workspace;
+}
+
+/** Keep status-only and retired workspaces out of the registry. */
+function pruneProviderWorkspace(key: string, workspace: ProviderWorkspace): void {
+  if (Object.keys(workspace).length === 0) providerWorkspaces.delete(key);
+}
 
 export function getProviderDriver(dir: string): AgyProviderDriver {
-  // Resolve spelling variants (./, ../) to one driver per directory. (Symlink
-  // variants still alias apart; the dir lock owns full canonicalization.)
-  const key = path.resolve(dir);
-  let driver = providerDrivers.get(key);
-  if (!driver) {
-    driver = new AgyProviderDriver();
-    providerDrivers.set(key, driver);
-  }
-  return driver;
+  const workspace = ensureProviderWorkspace(path.resolve(dir));
+  return (workspace.driver ??= new AgyProviderDriver());
 }
 
-/**
- * MCP bridges, one per directory, started lazily on the first bridged turn.
- * A stored `undefined` means bridging is disabled or failed for the dir —
- * turns proceed plain instead of retrying a broken server every turn.
- */
-const providerBridges = new Map<string, McpBridgeHandle | undefined>();
+async function loadProviderConfig(signal?: AbortSignal) {
+  const { config, status, bridgePolicy } = await loadAgyConfigState(undefined, signal);
+  if (bridgePolicy === "invalid") {
+    const reason = status === "unreadable" ? "could not read agy-config.json" : "providerBridge must be boolean";
+    throw new Error(`agy provider: ${reason}. Fix the config before starting a turn; see /agy doctor.`);
+  }
+  return { lean: config.providerLean === true, bridgeEnabled: bridgePolicy === "enabled" };
+}
 
-/**
- * Why a bridge is absent, when it is absent because it failed rather than
- * because `providerBridge: false` turned it off. The callers need the
- * difference: a plain turn is safe when the user asked for it and unsafe when
- * an approval bypass is active, since the bridge is what carries the deny
- * rules for agy's own shell and write tools.
- */
-const providerBridgeFailures = new Map<string, string>();
-
-async function ensureProviderBridge(dir: string): Promise<McpBridgeHandle | undefined> {
-  const key = path.resolve(dir);
-  if (providerBridges.has(key)) return providerBridges.get(key);
-  let handle: McpBridgeHandle | undefined;
+async function startProviderBridge(dir: string): Promise<ProviderBridgeState> {
   try {
-    const config = await loadAgyConfig();
-    if (config.providerBridge !== false) {
-      // Keep the bridge and its MCP SDK off the extension startup path.
-      const { startMcpBridge } = await import("./provider-mcp.js");
-      handle = await startMcpBridge(dir);
-      providerBridgeFailures.delete(key);
-    }
+    // Keep the bridge and its MCP SDK off the extension startup path.
+    const { startMcpBridge } = await import("./provider-mcp.js");
+    const handle = await startMcpBridge(dir);
+    // The bridge cleans up expected startup errors and returns no handle.
+    // That is a failure, not another way to opt out of tool policy.
+    return handle
+      ? { kind: "ready", handle, instance: Symbol() }
+      : { kind: "failed", reason: "could not start the loopback server or write its private configuration" };
   } catch (error) {
-    handle = undefined;
-    providerBridgeFailures.set(key, error instanceof Error ? error.message : String(error));
+    return { kind: "failed", reason: error instanceof Error ? error.message : String(error) };
   }
-  providerBridges.set(key, handle);
-  return handle;
 }
 
-/** The start failure recorded for this directory, if bridging failed. */
-export function providerBridgeFailure(dir: string): string | undefined {
-  return providerBridgeFailures.get(path.resolve(dir));
+function bridgeResetError(): Error {
+  return new Error("The Pi tool bridge was reset while preparing the provider turn. Retry the turn.");
+}
+
+async function ensureProviderBridge(key: string, dir: string): Promise<ProviderBridgeState> {
+  // The retired server may still own the next server's stable config path.
+  if (bridgeReset) throw bridgeResetError();
+  const workspace = ensureProviderWorkspace(key);
+  const startup = (workspace.bridge ??= { ready: startProviderBridge(dir) });
+  const state = await startup.ready;
+  // Reset detached this startup and now owns disposing of its result.
+  if (workspace.bridge !== startup) throw bridgeResetError();
+  startup.state = state;
+  return state;
 }
 
 /**
@@ -475,28 +538,36 @@ export function bridgeGuardError(input: {
   bridgeFailure?: string;
   skipPermissions: boolean;
 }): string | undefined {
-  if (!input.bridgeFailure || !input.skipPermissions) return undefined;
+  if (input.bridgeFailure === undefined || !input.skipPermissions) return undefined;
   return (
     `agy provider bridge failed to start for ${input.dir}: ${input.bridgeFailure}. ` +
     "Refusing to run with the permission bypass and no Pi tool policy. " +
-    "Fix the bridge, disable skipPermissions, or set providerBridge: false " +
-    "in agy-config.json to run plain deliberately."
+    "Run /agy doctor and fix the bridge. To opt out of Pi tool mediation deliberately, " +
+    "set providerBridge: false in agy-config.json."
   );
 }
 
-const providerRunners = new Map<string, ProviderTurnRunner>();
-
-/** Stop memoized bridges so the next turn re-resolves them (toggle support). */
-export async function resetProviderBridges(): Promise<void> {
-  const bridges = [...providerBridges.values()];
-  providerBridges.clear();
-  // A recorded failure is what refuses the next turn, so a deliberate reset
-  // (bridge toggle, config change) must clear it too — otherwise the refusal
-  // outlives the condition it reported.
-  providerBridgeFailures.clear();
-  await Promise.all(
-    bridges.map((bridge) => bridge?.stop().catch(() => undefined)),
-  );
+/** Retire memoized and in-flight bridges before letting new bridges start. */
+export function resetProviderBridges(): Promise<void> {
+  if (bridgeReset) return bridgeReset;
+  const retiring: ProviderBridgeStartup[] = [];
+  for (const [key, workspace] of providerWorkspaces) {
+    if (workspace.bridge) retiring.push(workspace.bridge);
+    delete workspace.bridge;
+    pruneProviderWorkspace(key, workspace);
+  }
+  if (!retiring.length) return Promise.resolve();
+  bridgeReset = Promise.all(retiring.map(async ({ ready }) => {
+    const state = await ready;
+    if (state.kind === "ready") {
+      try {
+        state.retireTurn?.();
+      } finally {
+        await state.handle.stop().catch(() => undefined);
+      }
+    }
+  })).then(() => undefined).finally(() => { bridgeReset = undefined; });
+  return bridgeReset;
 }
 
 export interface ProviderBridgeStatus {
@@ -509,8 +580,10 @@ export interface ProviderBridgeStatus {
 export function describeProviderBridges(): ProviderBridgeStatus[] {
   const out: ProviderBridgeStatus[] = [];
   try {
-    for (const [dir, bridge] of providerBridges) {
-      const description = bridge?.describe();
+    for (const [dir, { bridge }] of providerWorkspaces) {
+      const state = bridge?.state;
+      if (!state) continue;
+      const description = state.kind === "ready" ? state.handle.describe() : undefined;
       out.push({ dir, running: description?.listening ?? false, toolCount: description?.toolCount });
     }
   } catch {
@@ -552,24 +625,23 @@ export interface ProviderStatus {
 
 /** Non-creating driver lookup (status surfaces must not spawn state). */
 export function peekProviderDriver(dir: string): AgyProviderDriver | undefined {
-  return providerDrivers.get(path.resolve(dir));
+  return providerWorkspaces.get(path.resolve(dir))?.driver;
 }
 
 /** Point-in-time provider status for doctor and debugging. Never throws. */
 export function getProviderStatus(dir: string): ProviderStatus {
   const key = path.resolve(dir);
-  const suspended: ProviderStatusSuspended[] = [];
-  for (const [suspendedDir, entry] of suspendedByDir) {
-    if (suspendedDir === key) {
-      for (const call of entry.calls) {
-        suspended.push({ toolCallId: call.toolCallId, toolName: call.park.toolName, modelId: entry.modelId });
-      }
-    }
-  }
+  const workspace = providerWorkspaces.get(key);
+  const pending = workspace?.suspended;
+  const suspended: ProviderStatusSuspended[] = pending?.calls.map((call) => ({
+    toolCallId: call.toolCallId,
+    toolName: call.park.toolName,
+    modelId: pending.modelId,
+  })) ?? [];
   try {
-    const driver = providerDrivers.get(key);
-    const snapshot = driver?.snapshot();
-    const description = providerBridges.get(key)?.describe();
+    const snapshot = workspace?.driver?.snapshot();
+    const bridgeState = workspace?.bridge?.state;
+    const description = bridgeState?.kind === "ready" ? bridgeState.handle.describe() : undefined;
     return {
       dir: key,
       driver: snapshot
@@ -590,8 +662,8 @@ export function getProviderStatus(dir: string): ProviderStatus {
             listening: description.listening,
           }
         : undefined,
-      bridgeFailure: providerBridgeFailures.get(key),
-      diagnostics: providerDiagnostics.get(key),
+      bridgeFailure: bridgeState?.kind === "failed" ? bridgeState.reason : undefined,
+      diagnostics: workspace?.diagnostics,
       suspended,
       stagedImages: getLiveImageStagingCount(),
     };
@@ -602,11 +674,16 @@ export function getProviderStatus(dir: string): ProviderStatus {
 
 /** Kill all driver processes and drop them; the next turn respawns lazily. */
 export async function closeProviderDrivers(): Promise<void> {
-  const drivers = [...providerDrivers.values()];
-  providerDrivers.clear();
-  providerDiagnostics.clear();
-  providerRunners.clear();
-  clearSuspendedTurns();
+  const drivers: AgyProviderDriver[] = [];
+  for (const [key, workspace] of providerWorkspaces) {
+    if (workspace.driver) drivers.push(workspace.driver);
+    delete workspace.driver;
+    delete workspace.runner;
+    delete workspace.suspended;
+    delete workspace.diagnostics;
+    // Drivers must finish before the bridge servers are stopped.
+    pruneProviderWorkspace(key, workspace);
+  }
   await clearImageStaging();
   await Promise.all(drivers.map((driver) => driver.close()));
   await resetProviderBridges();
@@ -719,42 +796,6 @@ function hasUserMessageAfterToolCall(messages: ProviderTranscriptMessage[], tool
   return false;
 }
 
-/**
- * Whether the persisted conversation is a continuation of *this* transcript.
- *
- * `last_conversation_id` is per directory, so it answers "newest in this
- * workspace" — not "mine". Resuming on that alone let a second Pi session in
- * the same checkout, or a transcript that came from another provider, inherit
- * and append to a conversation it never took part in. The stored anchor makes
- * the claim checkable: the transcript must still start with exactly the
- * messages that conversation consumed, and must have grown past them.
- *
- * A record written before anchors existed cannot prove anything, so it is not
- * resumed; a transcript that has not grown past the anchor is not a
- * continuation either.
- */
-export function transcriptContinuesConversation(
-  anchor: { count: number; fingerprint: string } | undefined,
-  messages: readonly ProviderTranscriptMessage[],
-): boolean {
-  if (!anchor || !Number.isInteger(anchor.count) || anchor.count <= 0) return false;
-  if (typeof anchor.fingerprint !== "string" || anchor.fingerprint.length === 0) return false;
-  const conversational = messages.filter((message) => message.role !== "system");
-  if (conversational.length <= anchor.count) return false;
-  return transcriptFingerprint(conversational.slice(0, anchor.count)) === anchor.fingerprint;
-}
-
-/** Anchor for the messages an agy turn just consumed. */
-function transcriptAnchor(
-  messages: readonly ProviderTranscriptMessage[],
-): { count: number; fingerprint: string } {
-  // System messages carry Pi's tool catalog and prompt deltas, which change
-  // mid-session for reasons unrelated to the conversation. Excluding them keeps
-  // the anchor about the exchange, not about the tool list.
-  const conversational = messages.filter((message) => message.role !== "system");
-  return { count: conversational.length, fingerprint: transcriptFingerprint(conversational) };
-}
-
 interface SuspendedToolCall {
   toolCallId: string;
   park: ProviderToolPark;
@@ -777,55 +818,6 @@ interface SuspendedTurn {
   diagnostics?: ProviderDiagnostics;
 }
 
-interface ConversationSyncState {
-  conversationId: string;
-  /** Fingerprint of the system prompt in force; never the prompt itself. */
-  systemPromptHash: string;
-  bridgeToolsKey: string;
-  syncedInputCount: number;
-  syncedInputFingerprint: string;
-  syncedAssistantFingerprint: string;
-  /** Cumulative usage the conversation had reached, for a cold resume. */
-  usageSnapshot?: ValidatedAgyUsage;
-}
-
-/**
- * Rebuild the delta decision from the record an earlier process wrote. Every
- * field is compared again by the ladder below, so a stale record degrades to a
- * full prompt and never to a wrong delta.
- */
-function syncFromAnchor(
-  anchor: TranscriptAnchor | undefined,
-): ConversationSyncState | undefined {
-  if (!anchor?.assistant_fingerprint || !anchor.system_prompt_hash || !anchor.bridge_tools_key) {
-    return undefined;
-  }
-  return {
-    conversationId: "",
-    systemPromptHash: anchor.system_prompt_hash,
-    bridgeToolsKey: anchor.bridge_tools_key,
-    syncedInputCount: anchor.count,
-    syncedInputFingerprint: anchor.fingerprint,
-    syncedAssistantFingerprint: anchor.assistant_fingerprint,
-    ...(anchor.usage_snapshot ? { usageSnapshot: snapshotFromAnchor(anchor.usage_snapshot) } : {}),
-  };
-}
-
-/** The anchor filed for the messages a turn consumed. */
-function anchorForTurn(
-  messages: readonly ProviderTranscriptMessage[],
-  turn: { assistantFingerprint: string; systemPromptHash: string; bridgeToolsKey: string; lean: boolean; usageSnapshot?: ValidatedAgyUsage },
-): TranscriptAnchor {
-  return {
-    ...transcriptAnchor(messages),
-    assistant_fingerprint: turn.assistantFingerprint,
-    system_prompt_hash: turn.systemPromptHash,
-    bridge_tools_key: turn.bridgeToolsKey,
-    ...(turn.lean ? { provider_lean: true } : {}),
-    ...(turn.usageSnapshot ? { usage_snapshot: anchorUsageSnapshot(turn.usageSnapshot) } : {}),
-  };
-}
-
 /** Run cleanups sequentially, never throwing. */
 async function runImageCleanups(cleanups: Array<() => Promise<void>>): Promise<void> {
   for (const cleanup of cleanups) {
@@ -837,15 +829,12 @@ async function runImageCleanups(cleanups: Array<() => Promise<void>>): Promise<v
   }
 }
 
-// Suspended turns awaiting Pi tool results, keyed by directory. Entries are
-// consumed only by the Pi turn delivering the matching toolResult; anything
-// else leaves them untouched (another session's business) until the
-// suspension wall timer fires. Module scope so teardown can reach them.
-const suspendedByDir = new Map<string, SuspendedTurn>();
-
-/** Drop all suspended-turn records (teardown, tests). Runners are untouched. */
-export function clearSuspendedTurns(): void {
-  suspendedByDir.clear();
+/** Remove a consumed suspension without creating or retaining an empty workspace. */
+function dropWorkspaceSuspension(key: string): void {
+  const workspace = providerWorkspaces.get(key);
+  if (!workspace) return;
+  delete workspace.suspended;
+  pruneProviderWorkspace(key, workspace);
 }
 
 /**
@@ -868,8 +857,9 @@ export function createAgyStreamSimple(
   messages: ProviderTranscriptMessage[],
   options?: AgyStreamSimpleOptions,
 ) => AgyEventStream {
-  const resumeByModel = new Map<string, { id: string; lean: boolean }>();
+  const resumeByModel = new Map<string, ProviderResumeBinding>();
   const syncByModel = new Map<string, ConversationSyncState>();
+  let footerOwner: symbol | undefined;
   const getRunner = (dir: string): ProviderTurnRunner => deps.runner ?? getProviderRunner(dir);
 
   return (model, messages, options) => {
@@ -929,12 +919,27 @@ export function createAgyStreamSimple(
       // park transfers ownership into the suspension entry. Declared here
       // so both the try body and the catch below can clean it.
       const pendingImageCleanups: Array<() => Promise<void>> = [];
+      const footerToken = Symbol();
+      let footer: { mode: "lean" | "stock"; model: AgyModelId } | undefined;
       const setActivityStatus = (label: string | undefined): void => {
+        if (footerOwner !== footerToken || !footer) return;
         try {
-          deps.onActivity?.(label);
+          if (label === undefined) {
+            footerOwner = undefined;
+            deps.onActivity?.(undefined);
+          } else {
+            const quota = recentProviderQuota(dir, footer.model);
+            deps.onActivity?.(`agy ${footer.mode} · ${quota ? `last quota: ${quota} · ` : ""}${label}`);
+          }
         } catch {
           // Live status surfaces must never disrupt a turn.
         }
+      };
+      const startActivity = (lean: boolean, model: AgyModelId): void => {
+        if (!deps.onActivity) return;
+        footer = { mode: lean ? "lean" : "stock", model };
+        footerOwner = footerToken;
+        setActivityStatus("working…");
       };
 
       try {
@@ -1012,7 +1017,7 @@ export function createAgyStreamSimple(
 
         const runner = getRunner(dir);
         const skey = path.resolve(dir);
-        const prior = suspendedByDir.get(skey);
+        const prior = providerWorkspaces.get(skey)?.suspended;
         const deliveredByCall = prior
           ? prior.calls.map((call) => ({
               call,
@@ -1039,7 +1044,7 @@ export function createAgyStreamSimple(
           activeBridgeToolsKey = prior.bridgeToolsKey;
           prior.ownership?.assertValid();
           turnDiagnostics = prior.diagnostics;
-          suspendedByDir.delete(skey);
+          dropWorkspaceSuspension(skey);
           const resumeCleanups = [...prior.imageCleanups];
           // Deliver by bridge park id (what agy waits on), matched via the
           // shadow toolCall id (what Pi's transcript carries). Images riding
@@ -1065,6 +1070,7 @@ export function createAgyStreamSimple(
             }
           }
           try {
+            startActivity(lean, executedRawModelId);
             end = await runner.resume(
               deliveries,
               callbacks,
@@ -1090,7 +1096,7 @@ export function createAgyStreamSimple(
             // Our own transcript moved on without delivering (abort, reject,
             // retry): cancel the stale suspension and start fresh instead
             // of bricking the directory behind the suspended guard.
-            suspendedByDir.delete(skey);
+            dropWorkspaceSuspension(skey);
             try {
               runner.cancel(prior.ownership);
             } catch {
@@ -1098,12 +1104,10 @@ export function createAgyStreamSimple(
             }
             await runImageCleanups(prior.imageCleanups);
           }
-          const config = await loadAgyConfig(undefined, signal);
-          lean = config.providerLean === true;
-          if (lean && config.providerBridge === false) throw new Error("Lean mode requires providerBridge to be enabled.");
+          const config = await loadProviderConfig(signal);
+          lean = config.lean;
+          if (lean && !config.bridgeEnabled) throw new Error("Lean mode requires providerBridge to be enabled.");
           const previousResume = hasPriorAssistantTurn ? resumeByModel.get(model.id) : undefined;
-          let resume = previousResume?.lean === lean ? previousResume.id : undefined;
-          const modeChanged = previousResume !== undefined && previousResume.lean !== lean;
           let stored: AgySessionRecord | undefined;
           if (hasPriorAssistantTurn) {
             try {
@@ -1112,81 +1116,28 @@ export function createAgyStreamSimple(
               // Session-store failures must never block a turn.
             }
           }
-          let rejectedSavedConversation = false;
-          if (!resume && !modeChanged && stored?.last_conversation_id && stored.last_model === model.id &&
-            (stored.last_transcript_anchor?.provider_lean === true) === lean) {
-            if (transcriptContinuesConversation(stored.last_transcript_anchor, messages)) {
-              resume = stored.last_conversation_id;
-            } else {
-              rejectedSavedConversation = true;
-            }
-          }
-          const bridgedTools = projectBridgeTools(options?.tools ?? deps.tools ?? [], {
-            reserved: lean ? LEAN_RESERVED_TOOL_NAMES : BUILTIN_BRIDGE_TOOL_NAMES,
+          const bridgedTools = config.bridgeEnabled
+            ? projectBridgeTools(options?.tools ?? deps.tools ?? [], {
+                reserved: lean ? LEAN_RESERVED_TOOL_NAMES : BUILTIN_BRIDGE_TOOL_NAMES,
+              })
+            : [];
+          // Distinguish an explicit opt-out from a live bridge with no projected Pi tools.
+          activeBridgeToolsKey = config.bridgeEnabled ? bridgeToolsFingerprint(bridgedTools) : "bridge-off";
+          const resume = planProviderResume({
+            messages,
+            modelId: model.id,
+            lean,
+            stored,
+            previousResume,
+            cachedSync: syncByModel.get(model.id),
+            systemPromptHash: activeSystemPromptHash,
+            bridgeToolsKey: activeBridgeToolsKey,
           });
-          activeBridgeToolsKey = bridgeToolsFingerprint(bridgedTools);
-          // A fresh process has no in-memory sync, but the record remembers what
-          // the last completed turn actually sent. Seeding it is what lets a cold
-          // resume send only the new messages instead of replaying the
-          // transcript.
-          if (resume && syncByModel.get(model.id)?.conversationId !== resume) {
-            const anchor =
-              stored?.last_conversation_id === resume
-                ? normalizeTranscriptAnchor(stored?.last_transcript_anchor)
-                : undefined;
-            const restored = syncFromAnchor(anchor);
-            if (restored) syncByModel.set(model.id, { ...restored, conversationId: resume });
-          }
-          const sync = resume ? syncByModel.get(model.id) : undefined;
-          // The stored anchor counts non-system messages: Pi's system prompt and
-          // tool catalog ride in them and change for reasons unrelated to the
-          // conversation. The delta ladder uses the same convention.
-          const conversational = messages.filter((message) => message.role !== "system");
-          const prefixDiverged =
-            !!sync &&
-            transcriptFingerprint(conversational.slice(0, sync.syncedInputCount)) !== sync.syncedInputFingerprint;
-          const anchorDiverged =
-            !!sync &&
-            !prefixDiverged &&
-            conversational.length > sync.syncedInputCount &&
-            conversational[sync.syncedInputCount]?.role === "assistant" &&
-            transcriptFingerprint([conversational[sync.syncedInputCount]]) !== sync.syncedAssistantFingerprint;
-          const deltaFailureReason = !resume
-            ? rejectedSavedConversation
-              ? "saved conversation could not be matched to this transcript; started fresh"
-              : "no conversation to resume"
-            : !sync
-              ? "no synchronized prompt record"
-              : sync.conversationId !== resume
-                ? "conversation changed"
-                : sync.systemPromptHash !== activeSystemPromptHash
-                  ? "system prompt changed"
-                  : sync.bridgeToolsKey !== activeBridgeToolsKey
-                    ? "tool catalog changed"
-                    : prefixDiverged
-                      ? "earlier transcript changed"
-                      : conversational.length <= sync.syncedInputCount
-                        ? "no new messages"
-                        : conversational[sync.syncedInputCount]?.role !== "assistant"
-                          ? "assistant anchor missing"
-                          : anchorDiverged
-                            ? "assistant anchor changed"
-                            : undefined;
-          const canDelta = deltaFailureReason === undefined;
-          // A rewind, a regenerated reply or a compaction means agy already holds
-          // turns Pi no longer has. Appending the rewritten transcript would keep
-          // them in the model's context and replay the rest twice, so start clean
-          // and let the full prompt *be* the conversation. The stored anchor
-          // cannot cover this: it only gates resumes that come from the store.
-          const conversationRestarted = !canDelta && (prefixDiverged || anchorDiverged);
-          if (conversationRestarted) {
-            resumeByModel.delete(model.id);
-            resume = undefined;
-          }
+          if (resume.restoredSync) syncByModel.set(model.id, resume.restoredSync);
+          if (resume.conversationRestarted) resumeByModel.delete(model.id);
           let prompt: string;
-          if (canDelta) {
-            const deltaSync = sync!;
-            const deltaMessages = conversational.slice(deltaSync.syncedInputCount + 1);
+          if (resume.prompt.kind === "delta") {
+            const deltaMessages = resume.prompt.messages;
             const staged = await stageImages(collectImageBlocks(deltaMessages), dir);
             pendingImageCleanups.push(staged.cleanup);
             prompt = renderProviderDeltaPrompt(deltaMessages, staged.paths);
@@ -1198,21 +1149,23 @@ export function createAgyStreamSimple(
             const staged = await stageImages(collectImageBlocks(messages), dir);
             pendingImageCleanups.push(staged.cleanup);
             prompt = renderProviderPrompt(messages, systemPrompt || undefined, staged.paths, {
+              bridgeEnabled: config.bridgeEnabled,
               bridgedToolNames: bridgedTools.map((tool) => tool.name),
             });
           }
           turnDiagnostics = {
-            promptMode: canDelta ? "delta" : "full",
-            promptFallbackReason: deltaFailureReason,
-            ...(conversationRestarted ? { conversationRestarted: true } : {}),
-            deniedActions: providerDiagnostics.get(skey)?.deniedActions,
+            promptMode: resume.prompt.kind,
+            promptFallbackReason: resume.prompt.kind === "full" ? resume.prompt.reason : undefined,
+            ...(resume.conversationRestarted ? { conversationRestarted: true } : {}),
+            deniedActions: providerWorkspaces.get(skey)?.diagnostics?.deniedActions,
           };
-          providerDiagnostics.set(skey, turnDiagnostics);
+          ensureProviderWorkspace(skey).diagnostics = turnDiagnostics;
           // Capture before execution: later invocations can resolve a different
           // profile while this child remains parked on its original target.
           executedRawModelId = validateAgyModelId(
             turnModel.effort ? `${turnModel.full}-${turnModel.effort}` : turnModel.full,
           );
+          startActivity(lean, executedRawModelId);
           end = await runner.run({
             fullModel: turnModel.full,
             effort: turnModel.effort,
@@ -1220,10 +1173,11 @@ export function createAgyStreamSimple(
             dir,
             signal,
             timeoutMs: deps.timeoutMs ?? PROVIDER_TURN_TIMEOUT_MS,
-            resumeConversationId: resume,
-            usageBaseline: sync?.usageSnapshot,
+            resumeConversationId: resume.resumeConversationId,
+            usageBaseline: resume.usageBaseline,
             skipPermissions: deps.skipPermissions ?? true,
             lean,
+            plannedBridgeEnabled: config.bridgeEnabled,
             bridgedTools,
             callbacks,
           });
@@ -1256,7 +1210,7 @@ export function createAgyStreamSimple(
             });
           }
           end.ownership?.assertValid();
-          suspendedByDir.set(skey, {
+          ensureProviderWorkspace(skey).suspended = {
             runner,
             ownership: end.ownership,
             calls,
@@ -1267,7 +1221,7 @@ export function createAgyStreamSimple(
             lean,
             imageCleanups: pendingImageCleanups,
             diagnostics: turnDiagnostics,
-          });
+          };
           for (const toolCall of toolCalls) {
             output.content.push(toolCall);
             const toolIndex = output.content.length - 1;
@@ -1283,13 +1237,14 @@ export function createAgyStreamSimple(
         const result = end.result;
         // A late completion must not attach its usage to a newer prompt (or
         // recreate a diagnostic after shutdown cleared it).
-        if (turnDiagnostics && providerDiagnostics.get(skey) === turnDiagnostics) {
+        const currentWorkspace = providerWorkspaces.get(skey);
+        if (currentWorkspace && turnDiagnostics && currentWorkspace.diagnostics === turnDiagnostics) {
           const cacheReadTokens = result.usage?.cacheRead;
-          providerDiagnostics.set(skey, {
+          currentWorkspace.diagnostics = {
             ...turnDiagnostics,
             deniedActions: result.deniedActions?.length,
             ...(cacheReadTokens !== undefined && cacheReadTokens > 0 ? { cacheReadTokens } : {}),
-          });
+          };
         }
         setActivityStatus(undefined);
 
@@ -1344,7 +1299,7 @@ export function createAgyStreamSimple(
         else output.stopReason = "stop";
         if (result.conversationId) {
           resumeByModel.set(model.id, { id: result.conversationId, lean });
-          const syncedCount = messages.filter((message) => message.role !== "system").length;
+          const consumed = transcriptAnchor(messages);
           const syncState: ConversationSyncState | undefined =
             result.aborted || result.timedOut
               ? undefined
@@ -1352,10 +1307,8 @@ export function createAgyStreamSimple(
                   conversationId: result.conversationId,
                   systemPromptHash: activeSystemPromptHash,
                   bridgeToolsKey: activeBridgeToolsKey,
-                  syncedInputCount: syncedCount,
-                  syncedInputFingerprint: transcriptFingerprint(
-                    messages.filter((message) => message.role !== "system"),
-                  ),
+                  syncedInputCount: consumed.count,
+                  syncedInputFingerprint: consumed.fingerprint,
                   syncedAssistantFingerprint: transcriptFingerprint([output]),
                   ...(result.usageSnapshot ? { usageSnapshot: result.usageSnapshot } : {}),
                 };
@@ -1379,14 +1332,14 @@ export function createAgyStreamSimple(
               prior?.last_agent,
               executedRawModelId,
               syncState
-                ? anchorForTurn(messages, {
+                ? anchorForTurn(consumed, {
                     assistantFingerprint: syncState.syncedAssistantFingerprint,
                     systemPromptHash: syncState.systemPromptHash,
                     bridgeToolsKey: syncState.bridgeToolsKey,
                     lean,
                     ...(result.usageSnapshot ? { usageSnapshot: result.usageSnapshot } : {}),
                   })
-                : { ...transcriptAnchor(messages), ...(lean ? { provider_lean: true } : {}) },
+                : { ...consumed, ...(lean ? { provider_lean: true } : {}) },
             );
           } catch {
             // Recording failures must never fail a completed turn.

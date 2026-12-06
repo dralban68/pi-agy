@@ -34,9 +34,13 @@
     "test:lean-resume": "node --import ./tests/resolve-hook.mjs tests/live-lean-resume.ts",
     "typecheck": "tsc --noEmit --pretty false",
     "pack:check": "npm pack --dry-run --json",
+    "test:pack-consumer": "node tests/pack-consumer.ts",
     "test:bridge": "node --import ./tests/resolve-hook.mjs tests/live-bridge.ts",
     "test:bridge-contract": "node --import ./tests/resolve-hook.mjs tests/bridge-contract.ts",
-    "gate": "npm run typecheck && npm test && npm run pack:check"
+    "test:bridge-contract:all": "npm run test:bridge-contract && npm run test:bridge-contract -- --lean && npm run test:bridge-contract -- --lean-missing-auth",
+    "test:portable": "node --import ./tests/resolve-hook.mjs --test tests/config-file.test.ts tests/provider-mcp-config.test.ts tests/provider-resume.test.ts tests/provider-quota.test.ts tests/model-schema.test.ts tests/stream.test.ts",
+    "gate:portable": "npm run typecheck && npm run test:portable && npm run test:pack-consumer && npm run test:bridge-contract:all",
+    "gate": "npm run typecheck && npm test && npm run test:pack-consumer && npm run test:bridge-contract:all"
   },
   "files": [
     "LICENSE",
@@ -74,6 +78,6 @@
     "ws": "8.23.1"
   },
   "engines": {
-    "node": ">=20.3.0"
+    "node": ">=22.19.0"
   }
 }

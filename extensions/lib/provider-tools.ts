@@ -132,11 +132,14 @@ function unwrapRootComposition(
   return undefined;
 }
 
-/**
- * Project Pi tools into bridge definitions: exclude self-delegation,
- * sanitize MCP names, drop unserializable schemas. First-seen wins on
- * collisions so output is deterministic.
- */
+export const POLL_TOOL_NAME = "bridge_poll_result";
+export const READ_ONLY_BRIDGE_TOOL_NAMES = [
+  "agy_sessions_list",
+  "agy_quota_report",
+  "agy_model_catalog",
+  "activate_skill",
+] as const;
+
 /**
  * Names the bridge answers itself (sessions, quota, catalog, activate_skill,
  * bridge_poll_result). A projected Pi tool must never take one: `tools/list`
@@ -147,11 +150,7 @@ function unwrapRootComposition(
  * exactly this set.
  */
 export const BUILTIN_BRIDGE_TOOL_NAMES: ReadonlySet<string> = new Set([
-  "agy_sessions_list",
-  "agy_quota_report",
-  "agy_model_catalog",
-  "activate_skill",
-  "bridge_poll_result",
+  ...READ_ONLY_BRIDGE_TOOL_NAMES, POLL_TOOL_NAME,
 ]);
 
 export const LEAN_TOOL_INFO_NAME = "bridge_tool_info";
@@ -159,6 +158,11 @@ export const LEAN_RESERVED_TOOL_NAMES: ReadonlySet<string> = new Set([
   ...BUILTIN_BRIDGE_TOOL_NAMES, LEAN_TOOL_INFO_NAME,
 ]);
 
+/**
+ * Project Pi tools into bridge definitions: exclude self-delegation,
+ * sanitize MCP names, drop unserializable schemas. First-seen wins on
+ * collisions so output is deterministic.
+ */
 export function projectBridgeTools(
   sources: ProviderToolSource[],
   options?: {

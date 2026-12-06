@@ -7,7 +7,15 @@ for releases big enough to need them.
 
 ## Unreleased
 
-- Opt into a smaller Antigravity provider prompt with `providerLean`, with on-demand Pi tool schemas and the same native shell/write restrictions.
+- Closing a Pi session or sweeping old staging files no longer removes fresh attachments from another session.
+
+- Toggling the Pi tool bridge refreshes routing instructions in the same conversation and blocks launches prepared for a stale profile.
+- Resetting the Pi tool bridge closes pending starts, cancels active or parked turns using it, and refreshes idle agy children without dropping their conversations.
+- The provider footer shows lean or stock mode and recent low-quota or exhausted-quota observations without extra probes.
+- Config changes made from separate Pi sessions no longer overwrite each other’s unrelated settings.
+- Provider turns stop on invalid bridge config or when a required Pi tool bridge fails to start.
+- The documented Node.js minimum now matches the tested Pi host: 22.19.0.
+- Opt into a smaller Antigravity provider prompt with `/agy lean on`, with on-demand Pi tool schemas and the same native shell/write restrictions.
 - Polling a slow Pi tool waits for its result for up to 110 seconds, avoiding repeated model calls while it runs.
 - Live provider and bridge checks pick a low-effort model from the current catalog instead of requiring a Flash model.
 - `/agy doctor` distinguishes an unreported denial count from an explicit zero.

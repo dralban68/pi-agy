@@ -1,13 +1,19 @@
 import assert from "node:assert/strict";
-import { chmod, mkdtemp, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it, mock } from "node:test";
 
 import { resetPreflightCache, runPreflight } from "../extensions/lib/preflight.js";
-import { resetModelCatalog } from "../extensions/lib/inspect.js";
-import { readFakeAgyArgs, withFakeAgy } from "./helpers.js";
+import { getModelCatalogSourceDir, resetModelCatalog } from "../extensions/lib/inspect.js";
+import { withFakeAgy } from "./helpers.js";
 import { awaitNativeTurn, awaitWithWatchdog, withTimingFakeAgy, type FakeChild } from "./timing-helpers.js";
+
+/** Count only discovery: argv receipts from parallel fixture probes can share a slot. */
+async function modelProbeCount(bin: string): Promise<number> {
+  const log = await readFile(path.join(bin, "model-invocations"), "utf8");
+  return log.trim().split("\n").filter((line) => line === "models").length;
+}
 
 /**
  * Fake agy with a stateful `models` probe: sleeps past the 10s preflight
@@ -71,15 +77,14 @@ describe("preflight cold-start retry", () => {
         resetPreflightCache();
         const dirA = await mkdtemp(path.join(os.tmpdir(), "pi-agy-preflight-a-"));
         const dirB = await mkdtemp(path.join(os.tmpdir(), "pi-agy-preflight-b-"));
-        const invocations = async () => (await readFakeAgyArgs(bin)).length;
         await runPreflight(dirA, undefined, 60_000);
-        const cold = await invocations();
-        assert.ok(cold > 0, "expected cold preflight to spawn probes");
+        const cold = await modelProbeCount(bin);
+        assert.equal(cold, 1, "expected cold preflight to discover models");
         await runPreflight(dirA, undefined, 60_000);
-        assert.equal(await invocations(), cold, "same directory should hit the cache");
+        assert.equal(await modelProbeCount(bin), cold, "same directory should hit the cache");
         await runPreflight(dirB, undefined, 60_000);
-        assert.ok(
-          (await invocations()) > cold,
+        assert.equal(
+          await modelProbeCount(bin), cold + 1,
           "a new directory must not reuse another directory's snapshot",
         );
       },
@@ -95,7 +100,6 @@ describe("preflight cold-start retry", () => {
 
   it("rediscovers when another workspace installed the alias catalog", async () => {
     const rosterA = "gemini-3.8-flash-medium\tGemini 3.8 Flash (Medium)\n";
-    const rosterB = "gemini-4-neon-medium\tGemini 4 Neon (Medium)\n";
     await withFakeAgy(
       "{}",
       async (bin) => {
@@ -103,20 +107,22 @@ describe("preflight cold-start retry", () => {
         resetModelCatalog();
         const dirA = await mkdtemp(path.join(os.tmpdir(), "pi-agy-preflight-a-"));
         const dirB = await mkdtemp(path.join(os.tmpdir(), "pi-agy-preflight-b-"));
-        const invocations = async () => (await readFakeAgyArgs(bin)).length;
         await runPreflight(dirA, undefined, 60_000);
-        const afterA = await invocations();
+        const afterA = await modelProbeCount(bin);
+        assert.equal(getModelCatalogSourceDir(), dirA);
         // B refreshes the process-wide catalog while A's own timestamp is fresh.
         await runPreflight(dirB, undefined, 60_000);
-        assert.ok((await invocations()) > afterA);
+        assert.equal(await modelProbeCount(bin), afterA + 1);
+        assert.equal(getModelCatalogSourceDir(), dirB);
         // A must not resolve aliases through B's roster just because its own
         // preflight timestamp has not expired.
-        const beforeSecondA = await invocations();
+        const beforeSecondA = await modelProbeCount(bin);
         await runPreflight(dirA, undefined, 60_000);
-        assert.ok(
-          (await invocations()) > beforeSecondA,
+        assert.equal(
+          await modelProbeCount(bin), beforeSecondA + 1,
           "a foreign catalog must force rediscovery in this workspace",
         );
+        assert.equal(getModelCatalogSourceDir(), dirA);
       },
       0,
       0,
@@ -126,7 +132,6 @@ describe("preflight cold-start retry", () => {
       0,
       rosterA,
     );
-    void rosterB;
   });
 
   it("keeps the health retry inside the remaining timeout budget", async () => {

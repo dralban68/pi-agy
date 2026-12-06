@@ -23,9 +23,11 @@ interface FakeChild extends EventEmitter {
   close: (code?: number | null, signal?: NodeJS.Signals | null) => void;
 }
 
-const TOTAL_BUDGET_MS = 10_000;
+// This is an integration hang guard, not a latency assertion. Leave
+// scheduling headroom for the HTTP client, driver, and server on busy hosts.
+const TOTAL_BUDGET_MS = 30_000;
 const startedAt = performance.now();
-const deadline = startedAt + TOTAL_BUDGET_MS - 2_000;
+const deadline = startedAt + TOTAL_BUDGET_MS - 5_000;
 const cleanupDeadline = startedAt + TOTAL_BUDGET_MS;
 const fixtureRoot = await mkdtemp(path.join(os.tmpdir(), "pi-agy-bridge-contract-"));
 const workspace = path.join(fixtureRoot, "workspace");
@@ -63,12 +65,15 @@ async function withinBudget<T>(
   let timer: NodeJS.Timeout | undefined;
   try {
     const remaining = Math.floor(until - performance.now());
-    if (remaining <= 0) throw new Error(`bridge contract deadline exceeded during ${label}`);
     return await Promise.race([
-      promise,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`bridge contract deadline exceeded during ${label}`)), remaining);
+        const expire = () => reject(new Error(`bridge contract deadline exceeded during ${label}`));
+        if (remaining <= 0) expire();
+        else timer = setTimeout(expire, remaining);
       }),
+      // Observe rejection from the already-started operation even after the
+      // deadline wins; cancellation during teardown can still reject it.
+      promise,
     ]);
   } finally {
     if (timer) clearTimeout(timer);

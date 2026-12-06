@@ -20,12 +20,8 @@ jobs:
           node-version: '22'
           package-manager-cache: false
       - run: npm ci
-      - run: npm test
-      - run: npm run typecheck
+      - run: npm run gate
       - run: git diff --exit-code
-      - run: npm run pack:check
-      - name: Bridge contract (isolated, no agy process)
-        run: npm run test:bridge-contract
       - name: Dependency advisories (high or critical block)
         run: npm audit --audit-level=high
       - name: Registry attestations

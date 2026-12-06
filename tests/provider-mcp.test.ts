@@ -3,10 +3,12 @@ import { PassThrough } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { AgyProviderDriver } from "../extensions/lib/provider-driver.js";
 import { withTimingFakeAgy, awaitWithWatchdog, nativeSetTimeout } from "./timing-helpers.js";
+import { readFakeAgyArgs, withFakeAgy } from "./helpers.js";
 import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, it } from "node:test";
+import { StreamableHTTPServerTransport as BridgeTransport } from "../extensions/lib/mcp-transport.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -228,21 +230,44 @@ describe("MCP bridge", () => {
       try {
         const listed = await client.listTools();
         assert.deepEqual(
-          listed.tools.map((tool) => tool.name).sort(),
-          ["activate_skill", "agy_model_catalog", "agy_quota_report", "agy_sessions_list", "bridge_poll_result"],
+          listed.tools.map((tool) => tool.name),
+          ["agy_sessions_list", "agy_quota_report", "agy_model_catalog", "activate_skill", "bridge_poll_result"],
         );
+        assert.equal(handle.describe().toolCount, listed.tools.length);
         const sessions = (await client.callTool({ name: "agy_sessions_list", arguments: { dir } })) as {
           content: Array<{ text: string }>;
         };
         assert.match(sessions.content[0].text, /No agy conversations recorded/);
-        const unknown = (await client.callTool({ name: "nope", arguments: {} })) as {
-          isError?: boolean;
-        };
-        assert.equal(unknown.isError, true);
+        for (const name of ["nope", "__proto__"]) {
+          const unknown = await client.callTool({ name, arguments: {} }) as { isError?: boolean };
+          assert.equal(unknown.isError, true);
+        }
       } finally {
         await client.close();
       }
     });
+  });
+
+  it("reports quota through the read-only CLI command", async (t) => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "pi-agy-mcp-quota-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const usage = JSON.stringify({
+      groups: [{ name: "Gemini Models", buckets: [{ remainingFraction: 0.75 }] }],
+    });
+    await withFakeAgy("", async (bin) => {
+      const handle = await startBridge(dir);
+      const client = await connectClient(handle.url, await readToken(handle.configDir));
+      try {
+        const report = await client.callTool({ name: "agy_quota_report", arguments: { model: "gemini-3.8-flash-medium" } }) as {
+          content: Array<{ text: string }>; isError?: boolean;
+        };
+        assert.notEqual(report.isError, true);
+        assert.match(report.content[0].text, /75% remaining/);
+        assert.deepEqual(await readFakeAgyArgs(bin), [["--version"], ["--output-format", "json", "-p", "/usage"]]);
+      } finally {
+        await client.close();
+      }
+    }, 0, 0, "", "", usage);
   });
 
   it("accepts fresh clients after an earlier MCP initialization", async () => {
@@ -358,6 +383,39 @@ describe("MCP bridge", () => {
       const second = await fetch(handle.url, { method: "POST", headers, body: initBody });
       assert.equal(second.status, 200);
       await second.arrayBuffer();
+    });
+  });
+
+  it("releases a session slot if connection and transport cleanup both fail", async (t) => {
+    await withIsolatedAgentDir(async () => {
+      const dir = await mkdtemp(path.join(os.tmpdir(), "pi-agy-mcp-dir-"));
+      t.after(() => rm(dir, { recursive: true, force: true }));
+      const handle = await startMcpBridge(dir, { sessionCap: 1 });
+      assert.ok(handle);
+      handles.push(handle);
+      const token = await readToken(handle.configDir);
+      const attach = t.mock.method(BridgeTransport.prototype, "attach", () => { throw new Error("connect failed"); });
+      const close = t.mock.method(BridgeTransport.prototype, "close", async () => { throw new Error("close failed"); });
+      try {
+        const failed = await fetch(handle.url, {
+          method: "POST",
+          headers: { "content-type": "application/json", accept: "application/json, text/event-stream", [BRIDGE_TOKEN_HEADER]: token },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
+        });
+        assert.equal(failed.status, 503);
+        await failed.arrayBuffer();
+        assert.equal(attach.mock.callCount(), 1);
+        assert.ok(close.mock.callCount() > 0);
+      } finally {
+        attach.mock.restore();
+        close.mock.restore();
+      }
+      const client = await connectClient(handle.url, token);
+      try {
+        assert.equal((await client.listTools()).tools.length, 5);
+      } finally {
+        await client.close();
+      }
     });
   });
 

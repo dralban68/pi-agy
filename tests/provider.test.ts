@@ -1,17 +1,23 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { createHash } from "node:crypto";
 import { PassThrough } from "node:stream";
-import { withTimingFakeAgy, awaitWithWatchdog, nativeSetTimeout, type FakeChild } from "./timing-helpers.js";
+import { Server } from "node:net";
+import { withTimingFakeAgy, awaitNativeTurn, awaitWithWatchdog, nativeSetTimeout, type FakeChild } from "./timing-helpers.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import {
   bridgeGuardError,
+  describeProviderBridges,
   getProviderDriver,
   getProviderStatus,
+  peekProviderDriver,
+  resetProviderBridges,
 } from "../extensions/lib/provider.js";
 import { BRIDGE_TOKEN_HEADER, DEFAULT_PARK_ESCALATE_MS } from "../extensions/lib/provider-mcp.js";
 import { afterEach, describe, it, mock } from "node:test";
-import { chmod, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat as statPath, symlink, utimes, writeFile } from "node:fs/promises";
 
 import {
   buildProviderPermissionSettings,
@@ -35,6 +41,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
 import piAgyExtension from "../extensions/index.js";
 import { runAgyDoctor } from "../extensions/lib/doctor.js";
+import { checkAgyUsage } from "../extensions/lib/inspect.js";
 import { withDirLock } from "../extensions/lib/lock.js";
 import { AGY_PROVIDER_ID, closeProviderDrivers } from "../extensions/lib/provider.js";
 
@@ -120,7 +127,7 @@ describe("bridge guard", () => {
       skipPermissions: true,
     });
     assert.match(error ?? "", /bridge failed to start for \/repo: EADDRINUSE/);
-    assert.match(error ?? "", /disable skipPermissions/);
+    assert.match(error ?? "", /Run \/agy doctor/);
     assert.match(error ?? "", /providerBridge: false/);
   });
 
@@ -266,8 +273,29 @@ describe("provider streamSimple", () => {
     assert.equal(types.includes("thinking_start"), false);
     assert.equal(types.includes("thinking_delta"), false);
     assert.equal(types.includes("thinking_end"), false);
-    assert.deepEqual(statuses, ["▸ read → foo.ts", undefined]);
+    assert.deepEqual(statuses, ["agy stock · working…", "agy stock · ▸ read → foo.ts", undefined]);
     });
+  });
+
+  it("shows a recent matching quota observation without issuing another probe", async (t) => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "pi-agy-footer-quota-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const usage = JSON.stringify({ groups: [{ name: "Gemini Models", buckets: [{ remainingFraction: 0.05 }] }] });
+    await withFakeAgy("", async (bin) => {
+      await checkAgyUsage(dir);
+      const factory = createRecordingFactory();
+      const statuses: Array<string | undefined> = [];
+      const stream = createAgyStreamSimple(factory, {
+        dir,
+        entries: [...TEST_CATALOG],
+        onActivity: (label) => statuses.push(label),
+        runner: makeStaticRunner(async () => ({ text: "done", truncated: false, activity: [] })),
+      });
+      stream({ id: "gemini-3-8-flash" }, [userMessage("go")], {});
+      await settleStream(factory);
+      assert.deepEqual(statuses, ["agy stock · last quota: low · working…", undefined]);
+      assert.deepEqual(await readFakeAgyArgs(bin), [["--version"], ["--output-format", "json", "-p", "/usage"]]);
+    }, 0, 0, "", "", usage);
   });
 
   it("emits an error event for unknown models without spawning", async () => {
@@ -972,6 +1000,41 @@ describe("provider streamSimple", () => {
     });
   });
 
+  it("refreshes routing guidance when the bridge is toggled within a conversation", async (t) => {
+    await withIsolatedAgentDir(async () => {
+      const dir = await mkdtemp(path.join(os.tmpdir(), "pi-agy-bridge-prompt-"));
+      t.after(() => rm(dir, { recursive: true, force: true }));
+      const config = path.join(process.env.PI_CODING_AGENT_DIR!, "agy-config.json");
+      const factory = createRecordingFactory();
+      const requests: ProviderTurnRequest[] = [];
+      const stream = createAgyStreamSimple(factory, {
+        dir, entries: TEST_CATALOG,
+        tools: [{ name: "read", description: "Read", parameters: { type: "object" } }],
+        runner: makeStaticRunner(async (request) => {
+          requests.push(request);
+          return { text: "reply", truncated: false, activity: [], conversationId: "bridge-conversation" };
+        }),
+      });
+      const messages: ProviderTranscriptMessage[] = [];
+      for (const [index, enabled] of [true, false, false, true].entries()) {
+        await writeFile(config, JSON.stringify({ providerBridge: enabled }));
+        messages.push(userMessage(`question ${index}`));
+        const start = factory.events.length;
+        stream({ id: "gemini-3-8-flash" }, [...messages]);
+        await waitForStreamEnd(factory, start);
+        messages.push({ role: "assistant", content: "reply" });
+      }
+      assert.equal(requests.length, 4);
+      assert.match(requests[0].prompt, /pi-agy-tools MCP server\): read/);
+      assert.match(requests[1].prompt, /Pi tool bridge is disabled/);
+      assert.doesNotMatch(requests[1].prompt, /Prefer these pi-agy-tools/);
+      assert.deepEqual(requests[1].bridgedTools, []);
+      assert.equal(requests[2].prompt, "question 2");
+      assert.match(requests[3].prompt, /pi-agy-tools MCP server\): read/);
+      assert.deepEqual(requests.slice(1).map((request) => request.resumeConversationId), Array(3).fill("bridge-conversation"));
+    });
+  });
+
   it("sends only the delta prompt on synced resumed conversations and falls back on rewind or prompt change", async () => {
     await withIsolatedAgentDir(async () => {
       let currentSystemPrompt = "Be helpful.";
@@ -1434,7 +1497,10 @@ describe("provider active tool catalog", () => {
 describe("provider tool round-trip", () => {
   it("emits a shadow toolUse on park and resumes on toolResult", async () => {
     await withIsolatedAgentDir(async () => {
+    const config = path.join(process.env.PI_CODING_AGENT_DIR!, "agy-config.json");
+    await writeFile(config, '{"providerLean":true}');
     const factory = createRecordingFactory();
+    const statuses: Array<string | undefined> = [];
     const deliveries: Array<{ callId: string; text: string; isError: boolean }> = [];
     let resumes = 0;
     const runner: ProviderTurnRunner = {
@@ -1460,6 +1526,7 @@ describe("provider tool round-trip", () => {
       entries: [...TEST_CATALOG],
       runner,
       tools: [{ name: "read", description: "Read a file", parameters: { type: "object" } }],
+      onActivity: (label) => statuses.push(label),
     });
     const parkedStart = factory.events.length;
     streamSimple({ id: "gemini-3-8-flash" }, [userMessage("read the file")], {});
@@ -1481,8 +1548,9 @@ describe("provider tool round-trip", () => {
     assert.ok(toolCall);
     assert.equal(toolCall!.name, "read");
 
-    // Next Pi turn delivers the tool result: the suspended turn resumes on
-    // the same handler instance.
+    // The parked turn retains its profile even if the next fresh turn will use stock.
+    assert.deepEqual(statuses, ["agy lean · working…", undefined]);
+    await writeFile(config, '{"providerLean":false}');
     const resumeStart = factory.events.length;
     streamSimple(
       { id: "gemini-3-8-flash" },
@@ -1496,6 +1564,7 @@ describe("provider tool round-trip", () => {
     );
     await waitForStreamEnd(factory, resumeStart);
     assert.equal(resumes, 1);
+    assert.deepEqual(statuses, ["agy lean · working…", undefined, "agy lean · working…", undefined]);
     assert.deepEqual(parkedDone.message.content, parkedContentSnapshot);
     const resumedEvents = factory.events.slice(resumeStart);
     const resumedTextEnd = resumedEvents.find((event) => event.type === "text_end") as { content: string };
@@ -1679,8 +1748,8 @@ describe("provider image staging", () => {
     await staged.cleanup();
   });
 
-  it("keeps the --add-dir path stable across processes and refuses a foreign root", async () => {
-    const { ensureImageStagingRoot, resetImageStagingRoot } = await import("../extensions/lib/provider.js");
+  it("keeps the --add-dir path stable across processes and refuses a foreign root", async (t) => {
+    const { clearImageStaging, ensureImageStagingRoot, resetImageStagingRoot } = await import("../extensions/lib/provider.js");
     const workspace = await mkdtemp(path.join(os.tmpdir(), "pi-agy-ws-stable-"));
     const first = await ensureImageStagingRoot(workspace);
     // Stable across a re-resolve, which is what keeps agy's workspace surface
@@ -1692,6 +1761,7 @@ describe("provider image staging", () => {
 
     // A planted symlink must not be written through: the resolver falls back.
     const planted = await mkdtemp(path.join(os.tmpdir(), "pi-agy-planted-"));
+    t.after(() => rm(planted, { recursive: true, force: true }));
     const link = path.join(planted, "pi-agy-images");
     await symlink(planted, link);
     const previous = process.env.TMPDIR;
@@ -1703,11 +1773,73 @@ describe("provider image staging", () => {
       // matters is that the planted symlink is not the entry we used.
       const top = path.relative(planted, root).split(path.sep)[0];
       assert.notEqual(top, "pi-agy-images", `must not write through the planted link: ${root}`);
+      await clearImageStaging();
+      assert.deepEqual(await readdir(planted), ["pi-agy-images"]);
     } finally {
       if (previous === undefined) delete process.env.TMPDIR;
       else process.env.TMPDIR = previous;
       resetImageStagingRoot();
     }
+  });
+
+  it("only removes this process's staged images on teardown", async (t) => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "pi-agy-image-ownership-"));
+    t.after(() => rm(tmp, { recursive: true, force: true }));
+    const stagingModule = new URL("../extensions/lib/provider-prompt.ts", import.meta.url).href;
+    const stageInChild = async (clear: boolean) => {
+      const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "--eval", `
+        import assert from "node:assert/strict";
+        import { stageImages, clearImageStaging } from ${JSON.stringify(stagingModule)};
+        const block = {};
+        const staged = await stageImages([{ block, data: ${JSON.stringify(pngBase64)}, mimeType: "image/png" }], process.argv[1]);
+        const file = staged.paths.get(block);
+        assert.ok(file);
+        if (process.argv[2] === "true") await clearImageStaging();
+        console.log(file);
+      `, path.join(tmp, "workspace"), String(clear)], {
+        env: { ...process.env, TMPDIR: tmp, TMP: tmp, TEMP: tmp },
+        timeout: 10_000,
+      });
+      return stdout.trim();
+    };
+    const otherFile = await stageInChild(false);
+    const clearedFile = await stageInChild(true);
+    assert.equal(path.dirname(path.dirname(otherFile)), path.dirname(path.dirname(clearedFile)));
+    assert.notEqual(otherFile, clearedFile);
+    await assert.rejects(statPath(clearedFile), { code: "ENOENT" });
+    assert.deepEqual(await readFile(otherFile), Buffer.from(pngBase64, "base64"));
+  });
+
+  it("sweeps stale turns without removing workspace roots or fresh attachments", async (t) => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "pi-agy-image-sweep-"));
+    t.after(() => rm(tmp, { recursive: true, force: true }));
+    const { ensureImageStagingRoot, resetImageStagingRoot } = await import("../extensions/lib/provider.js");
+    for (const key of ["TMPDIR", "TMP", "TEMP"]) {
+      const previous = process.env[key];
+      process.env[key] = tmp;
+      t.after(() => {
+        if (previous === undefined) delete process.env[key];
+        else process.env[key] = previous;
+      });
+    }
+    resetImageStagingRoot();
+    t.after(resetImageStagingRoot);
+    const workspace = path.join(tmp, "workspace");
+    const scope = await ensureImageStagingRoot(workspace);
+    const anotherScope = await ensureImageStagingRoot(path.join(tmp, "active-workspace"));
+    const stale = path.join(anotherScope, "0000000000000001");
+    const fresh = path.join(scope, "0000000000000002");
+    const unrelated = path.join(scope, "not-a-turn");
+    await Promise.all([stale, fresh, unrelated].map(async (dir) => {
+      await mkdir(dir);
+      await writeFile(path.join(dir, "image-0.png"), "fixture");
+    }));
+    const old = new Date(Date.now() - 48 * 60 * 60_000);
+    await Promise.all([stale, unrelated, scope].map((dir) => utimes(dir, old, old)));
+    resetImageStagingRoot();
+    await ensureImageStagingRoot();
+    assert.deepEqual((await readdir(scope)).sort(), [path.basename(fresh), path.basename(unrelated)]);
+    assert.deepEqual(await readdir(anotherScope), []);
   });
 
   it("rejects an oversized image by size before decoding it", async () => {
@@ -1782,8 +1914,7 @@ describe("provider image staging", () => {
     await waitFor(() => /attached image saved at \S+\.png/.test(seenPrompt), "the staged path in the prompt");
     const match = /attached image saved at (\S+\.png)/.exec(seenPrompt);
     assert.ok(match, "prompt must reference the staged file");
-    const { stat } = await import("node:fs/promises");
-    await assert.rejects(stat(match![1]), /ENOENT/);
+    await waitForImageCleanup(match[1]);
     });
   });
 
@@ -1814,7 +1945,7 @@ describe("provider image staging", () => {
       [{ role: "user", content: [{ type: "text", text: "read this" }, imageBlock()] }],
       {},
     );
-    await waitFor(() => prompts.length > 0, "the parked turn");
+    await settleStream(factory);
     const match = /attached image saved at (\S+\.png)/.exec(prompts[0]);
     assert.ok(match);
     const { stat } = await import("node:fs/promises");
@@ -1832,8 +1963,7 @@ describe("provider image staging", () => {
       ],
       {},
     );
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    await assert.rejects(stat(match![1]), /ENOENT/);
+    await waitForImageCleanup(match[1]);
     });
   });
 });
@@ -1846,6 +1976,8 @@ describe("provider status", () => {
     assert.equal(status.driver, undefined);
     assert.equal(status.bridge, undefined);
     assert.deepEqual(status.suspended, []);
+    assert.equal(peekProviderDriver(dir), undefined);
+    assert.ok(!describeProviderBridges().some((bridge) => bridge.dir === dir));
     assert.equal(typeof status.stagedImages, "number");
   });
 
@@ -1875,6 +2007,54 @@ describe("provider status", () => {
     assert.equal(status.suspended.length, 1);
     assert.equal(status.suspended[0].toolName, "read");
     assert.ok(status.suspended[0].toolCallId.length > 0);
+    assert.equal(status.diagnostics?.promptMode, "full");
+    const driver = getProviderDriver(dir);
+    await resetProviderBridges();
+    assert.equal(peekProviderDriver(dir), driver);
+    assert.deepEqual(getProviderStatus(dir).suspended, status.suspended);
+    assert.equal(getProviderStatus(dir).diagnostics, status.diagnostics);
+    await closeProviderDrivers();
+    assert.equal(peekProviderDriver(dir), undefined);
+    assert.deepEqual(getProviderStatus(dir).suspended, []);
+    assert.equal(getProviderStatus(dir).diagnostics, undefined);
+    });
+  });
+
+  it("keeps the workspace runner and driver on bridge reset, then replaces both after shutdown", async (t) => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "pi-agy-workspace-registry-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const alias = `${dir}${path.sep}.`;
+    const raw = JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "fixture" } }) + "\n";
+    await withFakeAgy(raw, async () => {
+      const runner = getProviderRunner(dir);
+      const driver = peekProviderDriver(dir);
+      assert.ok(driver);
+      assert.equal(getProviderRunner(alias), runner);
+      assert.equal(getProviderDriver(alias), driver);
+      const request: ProviderTurnRequest = {
+        fullModel: "gemini-3.8-flash",
+        prompt: "fixed fixture",
+        dir,
+        signal: new AbortController().signal,
+        timeoutMs: 30_000,
+        skipPermissions: false,
+        bridgedTools: [],
+      };
+      await expectRunResult(runner.run(request));
+      assert.equal(getProviderStatus(alias).bridge?.listening, true);
+      await resetProviderBridges();
+      assert.equal(getProviderStatus(alias).bridge, undefined);
+      assert.equal(getProviderRunner(alias), runner);
+      assert.equal(peekProviderDriver(alias), driver);
+      await expectRunResult(runner.run(request));
+      assert.equal(getProviderStatus(alias).bridge?.listening, true);
+      await closeProviderDrivers();
+      assert.equal(getProviderStatus(alias).bridge, undefined);
+      assert.equal(peekProviderDriver(alias), undefined);
+      await assert.rejects(runner.run(request), /driver was closed/);
+      assert.ok(!describeProviderBridges().some((bridge) => bridge.dir === dir));
+      assert.notEqual(getProviderRunner(alias), runner);
+      assert.notEqual(peekProviderDriver(alias), driver);
     });
   });
 });
@@ -1886,12 +2066,25 @@ describe("provider status", () => {
  * up. Polling for the condition the assertion needs is the same wait without
  * the bet, and it still fails (with a label) rather than hanging.
  */
-async function waitFor(predicate: () => boolean, label: string, timeoutMs = 30_000): Promise<void> {
+async function waitFor(predicate: () => boolean | Promise<boolean>, label: string, timeoutMs = 30_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
-  while (!predicate()) {
+  while (!(await predicate())) {
     if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
+}
+
+/** Stream completion does not await asynchronous deletion of staged images. */
+async function waitForImageCleanup(file: string): Promise<void> {
+  await waitFor(async () => {
+    try {
+      await statPath(file);
+      return false;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+      throw error;
+    }
+  }, "staged image removal");
 }
 
 /** Resolve once a recorded turn has finished (the factory's `__end` marker). */
@@ -2226,6 +2419,181 @@ describe("provider default runner", () => {
     });
   });
 
+  it("retires an in-flight bridge startup before reset completes", async (t) => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "pi-agy-bridge-reset-pending-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    await withIsolatedAgentDir(async () => {
+      let launches = 0;
+      await withTimingFakeAgy({
+        taskOutput: '{"event":"result","result":{"status":"SUCCESS","response":"fixture"}}\n',
+        onSpawn: (_args, child) => { launches += 1; Object.assign(child, { stdin: new PassThrough() }); },
+      }, async (_children, signal, track) => {
+        let entered!: () => void;
+        let allowBind!: () => void;
+        const bindEntered = new Promise<void>((resolve) => { entered = resolve; });
+        const bindAllowed = new Promise<void>((resolve) => { allowBind = resolve; });
+        const listeners = new Set<Server>();
+        const listen = Server.prototype.listen;
+        const stub = mock.method(Server.prototype, "listen", function (this: Server, ...args: unknown[]) {
+          listeners.add(this);
+          entered();
+          void bindAllowed.then(() => Reflect.apply(listen, this, args));
+          return this;
+        } as typeof listen);
+        const runner = getProviderRunner(dir);
+        const request: ProviderTurnRequest = {
+          fullModel: "gemini-3.8-flash", prompt: "fixed fixture", dir, signal,
+          timeoutMs: 30_000, skipPermissions: true, bridgedTools: [],
+        };
+        const run = Promise.allSettled([track(runner.run(request))]);
+        let reset: Promise<void> | undefined;
+        try {
+          await awaitWithWatchdog(bindEntered, "bridge bind reached", 6_000);
+          let resetFinished = false;
+          reset = resetProviderBridges().then(() => { resetFinished = true; });
+          await awaitNativeTurn("reset is waiting on startup", 6_000);
+          assert.equal(resetFinished, false, "reset must wait for the in-flight bridge to be disposed of");
+          const otherDir = path.join(dir, "other-workspace");
+          await assert.rejects(awaitWithWatchdog(
+            track(getProviderRunner(otherDir).run({ ...request, dir: otherDir })),
+            "replacement rejected until reset settles", 6_000,
+          ), /bridge was reset/);
+          assert.equal(listeners.size, 1, "no new listeners should start during disposal");
+          allowBind();
+          const [result] = await awaitWithWatchdog(run, "retired turn settles", 6_000);
+          await awaitWithWatchdog(reset, "retired bridge disposal", 6_000);
+          assert.equal(result.status, "rejected");
+          if (result.status === "rejected") assert.match(String(result.reason), /bridge was reset/);
+          assert.equal(launches, 0);
+          assert.ok([...listeners].every((server) => !server.listening));
+          assert.deepEqual(await readdir(path.join(process.env.PI_CODING_AGENT_DIR!, "pi-agy-bridge")), []);
+          assert.ok(!describeProviderBridges().some((bridge) => bridge.dir === dir));
+        } finally {
+          allowBind();
+          try {
+            await awaitWithWatchdog(Promise.all([run, reset]), "bridge reset fixture cleanup", 6_000);
+          } finally {
+            stub.mock.restore();
+          }
+        }
+        assert.equal((await expectRunResult(track(runner.run(request)))).text, "fixture");
+        assert.equal(launches, 1);
+        assert.equal(getProviderStatus(dir).bridge?.listening, true);
+      });
+    });
+  });
+
+  it("recycles a warm agy child when the bridge is replaced at the same path", async (t) => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "pi-agy-bridge-replacement-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const conversation = "fixture-bridge-conversation";
+    const raw = JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "fixture", conversation_id: conversation } }) + "\n";
+    const launches: string[][] = [];
+    await withIsolatedAgentDir(async () => {
+      await withTimingFakeAgy({ onSpawn: (args, child) => {
+        assert.ok(args.includes("--input-format"), "only the fixture provider child should launch");
+        launches.push([...args]);
+        const stdin = new PassThrough();
+        Object.assign(child, { stdin });
+        stdin.on("data", () => queueMicrotask(() => child.stdout.write(raw)));
+      } }, async (_children, signal, track) => {
+        const runner = getProviderRunner(dir);
+        const request: ProviderTurnRequest = {
+          fullModel: "gemini-3.8-flash", prompt: "fixed fixture", dir, signal,
+          timeoutMs: 30_000, skipPermissions: true, bridgedTools: [],
+        };
+        await expectRunResult(track(runner.run(request)));
+        const resume = { ...request, resumeConversationId: conversation };
+        await expectRunResult(track(runner.run(resume)));
+        assert.equal(launches.length, 1, "an unchanged bridge should keep the warm child");
+        await resetProviderBridges();
+        const end = await expectRunResult(track(runner.run(resume)));
+        assert.equal(end.conversationId, conversation);
+        assert.equal(launches.length, 2, "a replacement bridge needs a fresh child");
+        const addDirs = (args: string[]) => args.flatMap((arg, index) => arg === "--add-dir" ? [args[index + 1]] : []);
+        assert.deepEqual(addDirs(launches[1]), addDirs(launches[0]), "bridge and staging paths stay stable");
+        const resumeAt = launches[1].indexOf("--conversation");
+        assert.ok(resumeAt >= 0);
+        assert.equal(launches[1][resumeAt + 1], conversation);
+        assert.equal(getProviderStatus(dir).driver?.lastRecycleReason, "bridge-changed");
+      });
+    });
+  });
+
+  it("refuses an approval-bypassed launch if bridge startup returns no handle", async (t) => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "pi-agy-bridge-start-failure-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const raw = JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "fixture" } }) + "\n";
+    await withFakeAgy(raw, async (bin) => {
+      const agentDir = process.env.PI_CODING_AGENT_DIR!;
+      const { mkdir } = await import("node:fs/promises");
+      await mkdir(agentDir, { recursive: true });
+      const bridgeRoot = path.join(agentDir, "pi-agy-bridge");
+      // Make only the fixture bridge's configuration storage unavailable.
+      await writeFile(bridgeRoot, "not a directory", { flag: "wx" });
+      const request: ProviderTurnRequest = {
+        fullModel: "gemini-3.8-flash",
+        prompt: "fixed fixture",
+        dir,
+        signal: new AbortController().signal,
+        timeoutMs: 30_000,
+        skipPermissions: true,
+        bridgedTools: [],
+      };
+      const runner = getProviderRunner(dir);
+      await assert.rejects(runner.run(request), /Refusing to run with the permission bypass/);
+      assert.deepEqual(await readFakeAgyArgs(bin), []);
+      assert.ok(getProviderStatus(dir).bridgeFailure);
+
+      await rm(bridgeRoot);
+      await resetProviderBridges();
+      assert.equal(getProviderStatus(dir).bridgeFailure, undefined);
+      assert.equal((await expectRunResult(runner.run(request))).text, "fixture");
+      const [launch] = await readFakeAgyArgs(bin);
+      assert.ok(launch.includes("--settings"), "retry must launch with the Pi tool policy");
+    });
+  });
+
+  it("blocks invalid bridge policy before launch, even after a valid disabled setting", async (t) => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "pi-agy-invalid-bridge-policy-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const raw = JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "fixture" } }) + "\n";
+    await withFakeAgy(raw, async (bin) => {
+      const config = path.join(process.env.PI_CODING_AGENT_DIR!, "agy-config.json");
+      const { mkdir } = await import("node:fs/promises");
+      await mkdir(path.dirname(config), { recursive: true });
+      const request: ProviderTurnRequest = {
+        fullModel: "gemini-3.8-flash",
+        prompt: "fixed fixture",
+        dir,
+        signal: new AbortController().signal,
+        timeoutMs: 30_000,
+        skipPermissions: true,
+        bridgedTools: [],
+      };
+      const runner = getProviderRunner(dir);
+      await writeFile(config, '{"providerBridge":"false"}');
+      await assert.rejects(runner.run(request), /providerBridge must be boolean/);
+      assert.deepEqual(await readFakeAgyArgs(bin), []);
+
+      await writeFile(config, '{"providerBridge":false}');
+      await assert.rejects(runner.run({ ...request, plannedBridgeEnabled: true }), /profile changed/);
+      assert.deepEqual(await readFakeAgyArgs(bin), []);
+      assert.equal((await expectRunResult(runner.run(request))).text, "fixture");
+      const [plain] = await readFakeAgyArgs(bin);
+      assert.ok(!plain.includes("--settings"));
+      await writeFile(config, '{"providerBridge":');
+      await assert.rejects(runner.run(request), /could not read agy-config.json/);
+      assert.equal((await readFakeAgyArgs(bin)).length, 1);
+
+      await writeFile(config, '{"providerBridge":true}');
+      assert.equal((await expectRunResult(runner.run(request))).text, "fixture");
+      const launches = await readFakeAgyArgs(bin);
+      assert.equal(launches.length, 2);
+      assert.ok(launches[1].includes("--settings"), "turn after re-enabling must carry Pi tool policy");
+    });
+  });
+
   it("skips the bridge dir when providerBridge is false", async () => {
     const raw =
       JSON.stringify({
@@ -2333,7 +2701,7 @@ describe("provider default runner", () => {
 
 describe("provider parked resource reclamation", () => {
   for (const subsequent of [false, true]) {
-    for (const failure of ["abort", "close", "error", "cancel", "shutdown"]) {
+    for (const failure of ["abort", "close", "error", "cancel", "reset", "shutdown"]) {
       it(`reclaims suspension, images and bridge on ${failure} (${subsequent ? "subsequent" : "first"} park)`, { timeout: 7000 }, async () => {
         await withIsolatedAgentDir(async () => {
           let configDir = "";
@@ -2394,9 +2762,10 @@ describe("provider parked resource reclamation", () => {
               if (failure === "close") child.close(3);
               if (failure === "error") child.emit("error", new Error("fake process error"));
               if (failure === "cancel") getProviderRunner(dir).cancel();
+              if (failure === "reset") await resetProviderBridges();
               if (failure === "shutdown") { await closeProviderDrivers(); await client.close(); }
               const settledCalls = await awaitWithWatchdog(Promise.allSettled(calls), "parked MCP cleanup", 2000);
-              if (failure !== "shutdown") {
+              if (failure !== "shutdown" && failure !== "reset") {
                 const last = settledCalls[settledCalls.length - 1];
                 assert.equal(last.status, "fulfilled");
                 if (last.status === "fulfilled") assert.equal(last.value.isError, true);
@@ -2408,6 +2777,12 @@ describe("provider parked resource reclamation", () => {
               }
               assert.equal(getProviderStatus(dir).stagedImages, 0);
               assert.throws(() => originalDriver.continueTurn(), failure === "shutdown" ? /closed/ : /no suspended turn/);
+              if (failure === "reset") {
+                assert.equal(peekProviderDriver(dir), originalDriver);
+                assert.equal(getProviderStatus(dir).bridge, undefined);
+                assert.equal(child.killRequested, true);
+                await assert.rejects(getProviderRunner(dir).resume([]), /no suspended operation/);
+              }
             } finally {
               await closeProviderDrivers();
               await client.close();
@@ -2477,6 +2852,19 @@ function callProbeTool(client: Client, name = "read") {
 }
 
 describe("default runner integration ownership", () => {
+  it("fails a running turn when its bridge is reset", { timeout: 7000 }, async () => {
+    await withProviderLifecycleProbe(async ({ dir, child, driver, runner, factory }) => {
+      await resetProviderBridges();
+      await waitForStreamEnd(factory, 0);
+      const failure = factory.events.find((event) => event.type === "error")?.error as { errorMessage?: string } | undefined;
+      assert.match(failure?.errorMessage ?? "", /bridge was reset during the provider turn/);
+      assert.equal(child.killRequested, true);
+      assert.equal(peekProviderDriver(dir), driver);
+      assert.equal(getProviderRunner(dir), runner);
+      assert.equal(getProviderStatus(dir).bridge, undefined);
+    });
+  });
+
   for (const catalog of ["different-name", "different-mapping"]) {
     it(`preserves owner catalog and handler on rejected ${catalog} start`, { timeout: 7000 }, async () => {
       await withProviderLifecycleProbe(async ({ dir, driver, runner, client, factory, parks }) => {

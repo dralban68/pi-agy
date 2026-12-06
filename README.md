@@ -6,7 +6,7 @@ Use Google's Antigravity models from inside Pi — no API key, no second window.
 pi install npm:@juanbenjumea/pi-agy
 ```
 
-**Needs:** Node.js >= 20.3 and an installed, signed-in `agy` CLI. It reuses the credentials `agy` already has; this package never asks for a key or manages your login.
+**Needs:** Pi on Node.js >= 22.19.0 and an installed, signed-in `agy` CLI. It reuses the credentials `agy` already has; this package never asks for a key or manages your login.
 
 ## What you get
 
@@ -128,7 +128,7 @@ Runs tasks straight from the TUI — no second LLM turn, and what you confirm is
 /agy doctor
 ```
 
-Also: `/agy agents`, `/agy usage`, `/agy quota`, `/agy bridge on|off|status`.
+Also: `/agy agents`, `/agy usage`, `/agy quota`, `/agy bridge on|off|status`, `/agy lean on|off|status`.
 
 The model picker refreshes the full concrete id list each time it opens, with alias shortcuts alongside. Discovery failures show the reason and mark cached choices as unverified.
 
@@ -160,13 +160,16 @@ Optional file: `$PI_CODING_AGENT_DIR/agy-config.json` (default `~/.pi/agent/agy-
 - `defaultModelCommand` — shell command whose stdout is a model alias, for quota-aware defaults. Output is validated and cached for a few minutes. Runs verbatim via `sh -c`, so only point it at something you control.
 - `quotaBalancing` — with no default configured, flip to `sonnet` once the Gemini group carried most recent work (≥ 3 conversations in 24h at > 75% share). Tune with `AGY_DEFAULT_MODEL_WINDOW_HOURS`, `AGY_DEFAULT_MODEL_MIN_SESSIONS`, `AGY_DEFAULT_MODEL_GEMINI_SHARE`. Unreadable usage means no signal, never an error.
 - `skipPermissions` — agy's permission-bypass flag for `accept-edits` runs, default `true`. Set `false` to keep agy's own checks; note agy's print mode has no interactive approval path, so restricted operations may then simply fail.
-- `providerBridge` — the provider's Pi-tool bridge, default `true`.
-- `providerLean` — experimental, default `false`. Set `true` to use a minimal stream-json agent with the Pi bridge rather than agy's default tool catalog. Requires `providerBridge`, an existing agy sign-in, and a CLI that supports the staging flags (tested on agy 1.5.25). The same native shell/write deny rules apply; Pi mediates those actions. The staged MCP config contains only the Pi bridge, rather than inheriting your global MCP catalog. Switching the flag starts a new agy conversation from Pi's visible transcript. This isn't an OS sandbox. A live cold-resume check passed on agy 1.5.25; cache hits aren't guaranteed. Lean mode looks up the current Pi tool’s argument schema on demand instead of putting every schema in the prompt. Individual lookup replies are capped at 12,000 characters; use stock mode for tools with larger schemas.
+- `providerBridge` — the provider's Pi-tool bridge, default `true`. Only an explicit `false` opts out. An unreadable config or a non-boolean bridge setting blocks new provider turns until corrected; use `/agy doctor` to see why.
+- `providerLean` — experimental, default `false`. Use `/agy lean on` (or set `true`) to use a minimal stream-json agent with the Pi bridge rather than agy's default tool catalog. Requires `providerBridge`, a file-backed agy sign-in in the layout tested with agy 1.5.25, and a CLI that supports the staging flags. If `/agy setup` reports ready but lean mode cannot stage that sign-in, use `/agy lean off` to return to stock mode. Turning off the bridge while lean is enabled blocks provider turns rather than silently switching profiles. The same native shell/write deny rules apply; Pi mediates those actions. The staged MCP config contains only the Pi bridge, rather than inheriting your global MCP catalog. Switching the flag starts a new agy conversation from Pi's visible transcript. This isn't an OS sandbox. A live cold-resume check passed on agy 1.5.25; cache hits aren't guaranteed. Lean mode looks up the current Pi tool’s argument schema on demand instead of putting every schema in the prompt. Individual lookup replies are capped at 12,000 characters; use stock mode for tools with larger schemas.
 
 Resolution order: `defaultModel` → `defaultModelCommand` → `quotaBalancing` → built-in fallback.
 
+Config changes made by pi-agy are serialized across Pi sessions; reading the config does not wait for a writer. The config must resolve to a regular file and is limited to 1 MiB. Updates follow config symlinks and lock the target; a broken link is reported as unreadable. On POSIX, new config files are owner-only by default and updates preserve existing permission bits. A busy writer times out after about three seconds. If a crashed writer leaves a `.lock` directory beside the config target, close all Pi sessions using that config before removing the empty directory. Manual editors and older pi-agy versions do not take this lock.
+
 ## Notes for the curious
 
+- **The provider footer shows lean or stock while agy is working.** If `/agy usage`, doctor, or another existing quota check reported low or exhausted quota for that model in the last minute, the footer shows that last observation. It never starts a quota probe itself.
 - **The bridge is local and locked down.** It listens on `127.0.0.1` only, requires a per-process secret header, and caps each authenticated request at 1 MiB and 10,000 structural elements across 64 levels, rejecting oversized input before any session or tool work happens. It bounds the other direction too: a Pi tool result longer than 64,000 characters is relayed head and tail with the omitted count named, so a runaway tool cannot flood agy's context.
 - **No runtime dependencies.** Everything the bridge needs from MCP lives in `extensions/lib/mcp-transport.ts`: JSON-RPC 2.0 dispatch, the initialize handshake, `tools/list`, `tools/call`, `ping`, session ids, and both JSON and SSE framing. The official SDK is a dev dependency, so the bridge tests keep driving this server with a real client and `agy` itself still connects to it — while an install of this package pulls nothing. Pi supplies the peer packages. `npm audit` is clean, and CI blocks on high or critical advisories and missing registry attestations.
 - **Turns in flight are serialized** per directory, so a delegated run can never race a provider turn in the same project.
@@ -183,7 +186,8 @@ Resolution order: `defaultModel` → `defaultModelCommand` → `quotaBalancing` 
 ## Development
 
 ```bash
-npm run gate          # typecheck + full suite + pack check, in one exit code
+npm run gate          # typecheck + full suite + installed tarball + all synthetic bridge contracts
+npm run gate:portable # no POSIX shell fixtures or real agy; CI runs it on macOS and Windows
 npm test              # full suite
 npm run typecheck
 npm run test:live     # read-only, no inference
@@ -196,9 +200,11 @@ npm run test:bridge-contract -- --lean-missing-auth
 PI_AGY_TEST_LEAN=1 npm run test:bridge  # billable: 64-tool lean catalog, schema lookup and polling
 ```
 
+Linux CI runs the full gate on the minimum supported Node (22.19.0) and the latest Node 22 and 24 releases. The minimum-version job treats incompatible dependency engine declarations as install errors. `npm run test:pack-consumer` installs the actual tarball offline in a temporary path with spaces. It checks that npm installs no additional runtime packages when Pi supplies the peers, and that Pi discovers the extension, provider, commands, and delegation skill. It does not publish or run inference. The smaller macOS and Windows gate includes that check, config persistence, lean-home staging, resume planning, quota hints, model and stream parsing, and all synthetic bridge modes. It does not qualify real agy sign-in, launches, or process-tree cleanup on those systems.
+
 `test:live` only reads your installed CLI. `test:bridge-contract` drives the provider's real registration, tool projection and loopback MCP transport against an in-memory fake `agy` child: one active Pi tool is listed beside the five bridge builtins, a fixed synthetic call round-trips, a second client initializes on the same bridge, and any real process launch fails the run. It proves local wiring only, not that agy discovers a model or answers a turn. `test:bridge` proves the `--settings` deny document really stops agy's built-in shell tool — with a positive control, so a pass can't mean the model just declined to act — reports how many bridged calls one turn produces, and holds a tool result until the real CLI opens a long poll (adds at least 20 seconds). `test:provider` spends two short turns on a low-effort model from the live catalog to assert streamed text, the conversation id, native usage, and that a reused process reports a delta rather than cumulative counters. Both billable checks print the discovered model they select; pass `-- <model-id>` to override it.
 
-Tests are qualified against the Pi SDK fixture at exactly 1.5.2, which needs Node >= 22.19.0 (ran on 22.23.4).
+Tests use the Pi SDK fixture pinned to version 1.5.2.
 
 ## License
 

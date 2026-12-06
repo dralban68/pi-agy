@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
@@ -225,7 +225,7 @@ describe("agy doctor", () => {
     const agentDir = await mkdtemp(path.join(os.tmpdir(), "pi-agy-doctor-agent-"));
     await writeFile(
       path.join(agentDir, "agy-config.json"),
-      JSON.stringify({ defaultModel: "not-a-model", skipPermissions: "yes" }),
+      JSON.stringify({ defaultModel: "not-a-model", skipPermissions: "yes", providerBridge: "no", providerLean: "yes" }),
     );
     await writeFile(path.join(agentDir, "agy-sessions.json"), "{broken");
     const usage = JSON.stringify({
@@ -240,12 +240,36 @@ describe("agy doctor", () => {
         assert.equal(report.status, "warn");
         assert.match(report.text, /! Config: .*unknown defaultModel 'not-a-model'/);
         assert.match(report.text, /skipPermissions must be boolean/);
+        assert.match(report.text, /providerBridge must be boolean \(fails closed\)/);
+        assert.match(report.text, /bridge state unknown \(providerBridge must be boolean\)/);
+        assert.match(report.text, /providerLean must be boolean/);
         assert.match(report.text, /! Sessions: .*contains invalid JSON/);
       } finally {
         if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
         else process.env.PI_CODING_AGENT_DIR = previousDir;
       }
     }, 0, 0, "", "", usage, 0, "gemini-3.8-flash-medium");
+  });
+
+  it("warns when lean is enabled with the bridge disabled", async (t) => {
+    const cwd = await mkdtemp(path.join(os.tmpdir(), "pi-agy-doctor-lean-"));
+    t.after(() => rm(cwd, { recursive: true, force: true }));
+    await withFakeAgy("", async (bin) => {
+      const agentDir = path.join(bin, "agent");
+      process.env.PI_CODING_AGENT_DIR = agentDir;
+      await mkdir(agentDir);
+      const configPath = path.join(agentDir, "agy-config.json");
+      await writeFile(configPath, '{"providerLean":true,"providerBridge":false}');
+      const report = await runAgyDoctor(cwd);
+      assert.match(report.text, /! Config: .*providerLean requires providerBridge/);
+      await writeFile(configPath, '{"providerLean":true}');
+      const ready = await runAgyDoctor(cwd);
+      assert.match(ready.text, /✓ Config: .*provider bridge on · lean on/);
+      await writeFile(configPath, JSON.stringify({ extra: "x".repeat(1024 * 1024) }));
+      const oversized = await runAgyDoctor(cwd);
+      assert.match(oversized.text, /! Config: .*exceeds the 1048576-byte limit/);
+      assert.match(oversized.text, /bridge state unknown \(config unreadable\)/);
+    }, 0, 0, "", "", doctorUsage, 0, liveRoster);
   });
 
   it("propagates cancellation instead of reporting environmental failures", async () => {

@@ -25,9 +25,8 @@
  *   `package.json` parses as nothing, and a truncated skill body would be
  *   served to the model as if it were complete.
  *
- * Callers get `null` for every failure — absent, unreadable, wrong type, too
- * large, cancelled — because all of these mean the same thing to a caller:
- * this candidate is not usable, and it must not be fatal.
+ * Probe helpers return `null` for unusable candidates. The strict async
+ * reader preserves errors and mode bits for callers that manage user state.
  */
 
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
@@ -78,42 +77,49 @@ export function readFileBoundedSync(file: string, { maxBytes }: BoundedRead): st
   }
 }
 
-async function readHandle(handle: FileHandle, size: number, signal?: AbortSignal): Promise<string | null> {
+async function readHandle(handle: FileHandle, file: string, size: number, signal?: AbortSignal): Promise<string> {
   const buffer = Buffer.allocUnsafe(size);
   let offset = 0;
   while (offset < size) {
     signal?.throwIfAborted();
     const { bytesRead } = await handle.read(buffer, offset, size - offset, offset);
-    if (bytesRead <= 0) return buffer.subarray(0, offset).toString("utf8");
+    if (bytesRead === 0) throw new Error(`${file} shrank while being read; retry the read`);
     offset += bytesRead;
   }
   return buffer.toString("utf8");
 }
 
-/** Async form of {@link readFileBoundedSync}; honours `signal` between reads. */
-export async function readFileBounded(
+/** Read a bounded regular file or throw, retaining the opened inode's mode. */
+export async function readRegularFileBounded(
   file: string,
   { maxBytes }: BoundedRead,
   signal?: AbortSignal,
-): Promise<string | null> {
-  let handle: FileHandle | undefined;
+): Promise<{ text: string; mode: number }> {
+  signal?.throwIfAborted();
+  const handle = await open(file, constants.O_RDONLY | constants.O_NONBLOCK);
   try {
     signal?.throwIfAborted();
-    handle = await open(file, constants.O_RDONLY | constants.O_NONBLOCK);
     const stat = await handle.stat();
-    if (!stat.isFile() || stat.size > maxBytes) return null;
-    return await readHandle(handle, stat.size, signal);
-  } catch {
-    // A cancelled read reports as unusable; the caller's own abort check
-    // decides whether that is an error.
-    return null;
+    if (!stat.isFile()) throw new Error(`${file} is not a regular file`);
+    if (stat.size > maxBytes) throw new Error(`${file} exceeds the ${maxBytes}-byte limit`);
+    const text = await readHandle(handle, file, stat.size, signal);
+    signal?.throwIfAborted();
+    const extra = Buffer.alloc(1);
+    // Detect a growing file without handing a truncated JSON prefix to callers.
+    const { bytesRead } = await handle.read(extra, 0, 1, stat.size);
+    signal?.throwIfAborted();
+    if (bytesRead) throw new Error(`${file} grew while being read; retry the read`);
+    return { text, mode: stat.mode };
   } finally {
-    if (handle) {
-      try {
-        await handle.close();
-      } catch {
-        // Nothing useful to do; the descriptor is abandoned, not reused.
-      }
-    }
+    await handle.close();
+  }
+}
+
+/** Async form of {@link readFileBoundedSync}; cancellation reports an unusable candidate. */
+export async function readFileBounded(file: string, options: BoundedRead, signal?: AbortSignal): Promise<string | null> {
+  try {
+    return (await readRegularFileBounded(file, options, signal)).text;
+  } catch {
+    return null;
   }
 }

@@ -12,6 +12,7 @@ import { parseAgyModelIds, type AgyModelId } from "./provider-models.js";
 import { compareModelIds } from "./model-sort.js";
 import { runPreflightCommand } from "./spawn.js";
 import { parseAgyUsage, usageError, type AgyUsageSnapshot } from "./usage.js";
+import { recordProviderQuota } from "./provider-quota.js";
 import { AGY_MODEL_ALIASES, type AgyModel } from "./cli.js";
 
 /**
@@ -340,6 +341,16 @@ export async function inspectAgyAgents(
 const MIN_NATIVE_USAGE_VERSION = [1, 1, 11] as const;
 
 export async function checkAgyUsage(
+  cwd: string,
+  signal?: AbortSignal,
+  timeoutMs?: number,
+): Promise<AgyUsageSnapshot | undefined> {
+  const snapshot = await probeAgyUsage(cwd, signal, timeoutMs);
+  recordProviderQuota(cwd, snapshot);
+  return snapshot;
+}
+
+async function probeAgyUsage(
   cwd: string,
   signal?: AbortSignal,
   timeoutMs?: number,

@@ -7,7 +7,7 @@ import {
   type AgyModel,
 } from "./lib/cli.js";
 import { runAgyDoctor } from "./lib/doctor.js";
-import { loadAgyConfig, saveAgyConfig } from "./lib/config.js";
+import { loadAgyConfig, loadAgyConfigState, saveAgyConfig } from "./lib/config.js";
 import { AGY_PROVIDER_ID, describeProviderBridges, resetProviderBridges } from "./lib/provider.js";
 import { createAgySetup } from "./lib/setup.js";
 import { INSTALL_HINT } from "./lib/spawn.js";
@@ -82,27 +82,33 @@ export async function showBridge(ctx: ExtensionCommandContext, arg?: string): Pr
       ctx.ui.setStatus("agy", `agy: turning the provider bridge ${sub}…`);
       await saveAgyConfig({ providerBridge: sub === "on" });
       // Drop memoized servers so the next provider turn re-resolves;
-      // drivers recycle on the bridge-dir change by themselves.
+      // drivers recycle on bridge replacement even if the config path stays stable.
       await resetProviderBridges();
+      const leanBlocked = sub === "off" && (await loadAgyConfig()).providerLean === true;
       ctx.ui.notify(
         sub === "on"
           ? "Provider bridge on: agy turns get Pi tools via localhost MCP (takes effect on the next turn)."
-          : "Provider bridge off: agy turns run plain (takes effect on the next turn).",
-        "info",
+          : leanBlocked
+            ? "Provider bridge off. Lean provider turns are blocked until you run /agy lean off or /agy bridge on."
+            : "Provider bridge off: agy turns run plain (takes effect on the next turn).",
+        leanBlocked ? "warning" : "info",
       );
       return;
     }
-    const config = await loadAgyConfig().catch(() => ({ providerBridge: true as const }));
-    const enabled = config.providerBridge !== false;
+    const { bridgePolicy } = await loadAgyConfigState();
     const bridges = describeProviderBridges();
     const running = bridges.filter((bridge) => bridge.running);
     const lines = [
-      `Provider bridge: ${enabled ? "on" : "off"} (agy-config.json${enabled ? "" : " — set providerBridge or run /agy bridge on"})`,
+      bridgePolicy === "invalid"
+        ? "Provider bridge: unknown (invalid config — see /agy doctor)"
+        : `Provider bridge: ${bridgePolicy === "enabled" ? "on" : "off"} (agy-config.json)`,
       running.length > 0
         ? `running servers (${running.length}):\n${running.map((bridge) => `- ${bridge.dir} · ${bridge.toolCount ?? 0} tools`).join("\n")}`
-        : "no bridge servers running (one starts on the next provider turn)",
+        : bridgePolicy === "enabled"
+          ? "no bridge servers running (one starts on the next provider turn)"
+          : "no bridge servers running",
     ];
-    ctx.ui.notify(lines.join("\n"), "info");
+    ctx.ui.notify(lines.join("\n"), bridgePolicy === "invalid" ? "warning" : "info");
   } catch (error) {
     if (ctx.signal?.aborted) ctx.ui.notify("agy: bridge check cancelled", "info");
     else {
@@ -111,6 +117,50 @@ export async function showBridge(ctx: ExtensionCommandContext, arg?: string): Pr
     }
   } finally {
     ctx.ui.setStatus("agy", undefined);
+  }
+}
+
+/** `/agy lean [on|off|status]` — configure the experimental provider profile. */
+export async function showLean(ctx: ExtensionCommandContext, arg = "status"): Promise<void> {
+  const sub = arg.toLowerCase();
+  if (sub !== "status" && sub !== "on" && sub !== "off") {
+    ctx.ui.notify("agy: lean takes on, off, or no argument (status)", "error");
+    return;
+  }
+  try {
+    await ctx.waitForIdle();
+    const { config, status, bridgePolicy } = await loadAgyConfigState();
+    if (status === "unreadable") {
+      ctx.ui.notify("Cannot read agy-config.json. Fix it before changing lean mode; see /agy doctor.", "error");
+      return;
+    }
+    const blocked = bridgePolicy !== "enabled";
+    const enabled = config.providerLean === true;
+    if (sub === "status") {
+      ctx.ui.notify(
+        enabled && blocked
+          ? "Provider lean mode: on (blocked — requires the Pi tool bridge; run /agy bridge on or /agy lean off)."
+          : `Provider lean mode: ${enabled ? "on (experimental)" : "off (stock profile)"}.`,
+        enabled && blocked ? "warning" : "info",
+      );
+      return;
+    }
+    if (sub === "on" && blocked) {
+      ctx.ui.notify("Lean mode requires the Pi tool bridge. Run /agy bridge on first.", "error");
+      return;
+    }
+    if (config.providerLean === (sub === "on")) {
+      ctx.ui.notify(`Provider lean mode is already ${sub}.`, "info");
+      return;
+    }
+    await saveAgyConfig({ providerLean: sub === "on" });
+    ctx.ui.notify(
+      `Provider lean mode: ${sub}. The next provider turn uses the new setting; switching profiles starts a new agy conversation from Pi's visible transcript.`,
+      "info",
+    );
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    ctx.ui.notify(`agy lean failed: ${message}`, "error");
   }
 }
 

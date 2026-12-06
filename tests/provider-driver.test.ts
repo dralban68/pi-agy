@@ -545,6 +545,29 @@ done
     });
   });
 
+  it("does not cancel the active turn on behalf of a queued owner", async () => {
+    await withTimingFakeAgy({ onSpawn: (_args, child) => { Object.assign(child, { stdin: new PassThrough() }); } }, async (children, signal, trackTurn) => {
+      const driver = track(new AgyProviderDriver());
+      const running = trackTurn(driver.turn(profile, turnOptions({ owner: Symbol(), signal })));
+      await Promise.resolve();
+      const [child] = children;
+      assert.ok(child);
+      const owner = Symbol();
+      const controller = new AbortController();
+      const queued = trackTurn(driver.turn(profile, turnOptions({ owner, signal: controller.signal })));
+      const queuedRejected = assert.rejects(queued, /turn was cancelled/);
+      driver.cancelSuspended("bridge reset", owner);
+      controller.abort();
+      assert.equal(child.killRequested, false);
+      child.stdout.write('{"event":"result","result":{"status":"SUCCESS","response":"kept running"}}\n');
+      const result = await awaitWithWatchdog(running, "unrelated active turn completes");
+      assert.equal(result.kind, "done");
+      if (result.kind === "done") assert.equal(result.outcome.text, "kept running");
+      await awaitWithWatchdog(queuedRejected, "retired queued turn is cancelled");
+      assert.equal(driver.snapshot().stats.turns, 1);
+    });
+  });
+
   it("micro-batches parallel parks into one parked phase", async () => {
     await withTimingFakeAgy({ onSpawn: (_args, child) => { Object.assign(child, { stdin: new PassThrough() }); } }, async () => {
       const driver = track(new AgyProviderDriver({ parkBatchMs: 15 }));

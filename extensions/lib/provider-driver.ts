@@ -59,6 +59,8 @@ export interface ProviderDriverProfile {
   skipPermissions: boolean;
   /** Bridge config dir for an extra `--add-dir` (MCP tool discovery). */
   bridgeDir?: string;
+  /** In-memory identity: a restarted bridge can reuse the same path and port. */
+  bridgeInstance?: symbol;
   /** Image staging root for an extra `--add-dir` (sandboxed file reads). */
   imageRoot?: string;
   /** Fingerprint of the bridged Pi-tool catalog; changes recycle (fresh ListTools). */
@@ -70,6 +72,8 @@ export interface ProviderDriverProfile {
 }
 
 export interface ProviderDriverTurn {
+  /** Stable across phases, even when Pi replaces the abort signal. */
+  owner?: symbol;
   prompt: string;
   resumeConversationId?: string;
   /**
@@ -170,6 +174,7 @@ export const PROVIDER_TURN_INACTIVITY_MS = 15 * 60_000;
 export const PROVIDER_PARK_BATCH_MS = 15;
 
 interface ActiveTurn {
+  owner?: symbol;
   signal: AbortSignal;
   timeoutMs: number;
   onText?: (delta: string) => void;
@@ -467,9 +472,9 @@ export class AgyProviderDriver {
   }
 
   /** Abandon the active turn (suspended or not): kill the child and fail loudly. */
-  cancelSuspended(message: string): void {
+  cancelSuspended(message: string, owner?: symbol): void {
     const turn = this.active;
-    if (!turn) return;
+    if (!turn || (owner !== undefined && turn.owner !== owner)) return;
     this.killChild();
     this.abandonTurn(turn, new Error(message));
   }
@@ -528,11 +533,12 @@ export class AgyProviderDriver {
 
   private recycleReason(profile: ProviderDriverProfile, resume?: string): string | undefined {
     if (!this.child || !this.profile) return "no-process";
-    if (profileKey(this.profile) !== profileKey(profile)) {
+    const bridgeChanged = this.profile.bridgeInstance !== profile.bridgeInstance;
+    if (bridgeChanged || profileKey(this.profile) !== profileKey(profile)) {
       if (this.profile.dir !== profile.dir) return "dir-changed";
       if (this.profile.fullModel !== profile.fullModel) return "model-changed";
       if ((this.profile.effort ?? "") !== (profile.effort ?? "")) return "effort-changed";
-      if ((this.profile.bridgeDir ?? "") !== (profile.bridgeDir ?? "")) return "bridge-changed";
+      if (bridgeChanged || (this.profile.bridgeDir ?? "") !== (profile.bridgeDir ?? "")) return "bridge-changed";
       if ((this.profile.imageRoot ?? "") !== (profile.imageRoot ?? "")) return "images-changed";
       if ((this.profile.bridgeTools ?? "") !== (profile.bridgeTools ?? "")) return "tools-changed";
       if ((this.profile.settingsJson ?? "") !== (profile.settingsJson ?? "")) return "settings-changed";
@@ -987,6 +993,7 @@ export class AgyProviderDriver {
       }
       // Replay anything the process emitted before this turn existed.
       const turn: ActiveTurn = {
+        owner: options.owner,
         signal: options.signal,
         timeoutMs: options.timeoutMs,
         onText: options.onText,

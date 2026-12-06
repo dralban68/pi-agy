@@ -1,22 +1,51 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, realpath, rename, rmdir, unlink } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 
 import { isAgyModel, type AgyModel } from "./cli.js";
+import { readRegularFileBounded } from "./safe-read.js";
 import { getDefaultStorePath } from "./sessions.js";
 
 const execFileAsync = promisify(execFile);
 
 const COMMAND_TTL_MS = 5 * 60 * 1000;
 const COMMAND_TIMEOUT_MS = 5_000;
+const CONFIG_WRITE_WAIT_MS = 3_000;
+const CONFIG_WRITE_RETRY_MS = 25;
+const CONFIG_RENAME_MAX_ATTEMPTS = 5;
+const MAX_CONFIG_BYTES = 1024 * 1024;
+
+// Opening or resolving a dangling link produces the same ENOENT as an
+// absent config. Only actual absence should enable defaults or creation.
+async function rethrowUnlessConfigAbsent(configPath: string, error: unknown): Promise<void> {
+  if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
+  try {
+    if (!(await lstat(configPath)).isSymbolicLink()) return;
+  } catch (statError) {
+    if ((statError as NodeJS.ErrnoException)?.code === "ENOENT") return;
+    throw statError;
+  }
+  throw new Error(`${configPath} could not be resolved: its symlink target is missing.`, { cause: error });
+}
+
+export async function readAgyConfigFile(configPath: string, signal?: AbortSignal) {
+  try {
+    return await readRegularFileBounded(configPath, { maxBytes: MAX_CONFIG_BYTES }, signal);
+  } catch (error) {
+    signal?.throwIfAborted();
+    await rethrowUnlessConfigAbsent(configPath, error);
+    throw error;
+  }
+}
 
 /**
  * Optional overrides loaded from `$PI_CODING_AGENT_DIR/agy-config.json`
- * (default `~/.pi/agent/agy-config.json`). Missing or malformed files fall
- * back to built-in defaults.
+ * (default `~/.pi/agent/agy-config.json`). A missing file uses defaults;
+ * an unreadable or malformed file disables permission-sensitive options.
  */
 export interface AgyConfig {
   /**
@@ -69,15 +98,16 @@ export type AgyConfigStatus = "ok" | "missing" | "unreadable";
 export interface AgyConfigLoad {
   config: AgyConfig;
   status: AgyConfigStatus;
+  /** Only a valid, explicit false opts out of Pi tool mediation. */
+  bridgePolicy: "enabled" | "disabled" | "invalid";
 }
 
 /**
  * Read the config and say how the read went.
  *
- * Callers that only need the values use `loadAgyConfig`. Doctor and the bridge
- * guard also need `status`: "no setting" and "could not read the setting" look
- * identical in the returned object, and only one of them means the user is
- * running with an approval bypass because nothing said otherwise.
+ * Callers that only need normalized values use `loadAgyConfig`. Diagnostics
+ * and provider policy also need to distinguish explicit opt-out from an
+ * unreadable file or invalid setting, even when both normalize to false.
  */
 export async function loadAgyConfigState(
   configPath = getDefaultConfigPath(),
@@ -85,13 +115,13 @@ export async function loadAgyConfigState(
 ): Promise<AgyConfigLoad> {
   let text: string;
   try {
-    text = await readFile(configPath, { encoding: "utf8", signal });
+    ({ text } = await readAgyConfigFile(configPath, signal));
   } catch (error) {
-    if (error instanceof Error && error.name === "AbortError") throw error;
+    signal?.throwIfAborted();
     if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
-      return { config: {}, status: "missing" };
+      return { config: {}, status: "missing", bridgePolicy: "enabled" };
     }
-    return { config: { skipPermissions: false, providerBridge: false }, status: "unreadable" };
+    return { config: { skipPermissions: false, providerBridge: false }, status: "unreadable", bridgePolicy: "invalid" };
   }
 
   let parsed: unknown;
@@ -106,7 +136,7 @@ export async function loadAgyConfigState(
   // defaults: they are permissive (skipPermissions defaults true), so doing so
   // would silently restore the bypass the file was written to remove.
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    return { config: { skipPermissions: false, providerBridge: false }, status: "unreadable" };
+    return { config: { skipPermissions: false, providerBridge: false }, status: "unreadable", bridgePolicy: "invalid" };
   }
 
   const record = parsed as Record<string, unknown>;
@@ -124,14 +154,17 @@ export async function loadAgyConfigState(
     // A malformed permission setting must never silently enable bypasses.
     config.skipPermissions = false;
   }
+  let bridgePolicy: AgyConfigLoad["bridgePolicy"] = "enabled";
   if (typeof record.providerBridge === "boolean") {
     config.providerBridge = record.providerBridge;
+    if (!record.providerBridge) bridgePolicy = "disabled";
   } else if ("providerBridge" in record) {
     // A malformed bridge setting must never silently open new surface.
     config.providerBridge = false;
+    bridgePolicy = "invalid";
   }
   if (typeof record.providerLean === "boolean") config.providerLean = record.providerLean;
-  return { config, status: "ok" };
+  return { config, status: "ok", bridgePolicy };
 }
 
 export async function loadAgyConfig(
@@ -139,6 +172,36 @@ export async function loadAgyConfig(
   signal?: AbortSignal,
 ): Promise<AgyConfig> {
   return (await loadAgyConfigState(configPath, signal)).config;
+}
+
+/** Lock only cooperative writers; readers always see the last complete file. */
+async function withConfigWriteLock(configPath: string, write: () => Promise<void>): Promise<void> {
+  const lockPath = `${configPath}.lock`;
+  await mkdir(path.dirname(configPath), { recursive: true });
+  const deadline = performance.now() + CONFIG_WRITE_WAIT_MS;
+  while (true) {
+    try {
+      await mkdir(lockPath, { mode: 0o700 });
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      if (performance.now() >= deadline) {
+        throw new Error(
+          `Timed out waiting for the agy config write lock: ${lockPath}. ` +
+          "Retry, or if a writer crashed, close all Pi sessions using this config before removing the empty lock directory.",
+        );
+      }
+      // Never steal based on age. A suspended writer could wake up and
+      // publish an old snapshot over a setting another writer just saved.
+      await delay(CONFIG_WRITE_RETRY_MS);
+    }
+  }
+  try {
+    await write();
+  } finally {
+    // Non-recursive: the lock is empty; never delete accompanying user data.
+    await rmdir(lockPath).catch(() => undefined);
+  }
 }
 
 /**
@@ -154,10 +217,25 @@ export async function saveAgyConfig(
   patch: Partial<AgyConfig>,
   configPath = getDefaultConfigPath(),
 ): Promise<void> {
+  const requested = path.resolve(configPath);
+  let target: string;
+  try {
+    target = await realpath(requested);
+  } catch (error) {
+    await rethrowUnlessConfigAbsent(requested, error);
+    target = requested;
+  }
+  await withConfigWriteLock(target, () => patchConfigFile(target, patch));
+}
+
+async function patchConfigFile(configPath: string, patch: Partial<AgyConfig>): Promise<void> {
   let base: Record<string, unknown> = {};
   let text: string | undefined;
+  let existingMode: number | undefined;
   try {
-    text = await readFile(configPath, { encoding: "utf8" });
+    const existing = await readAgyConfigFile(configPath);
+    text = existing.text;
+    if (process.platform !== "win32") existingMode = existing.mode & 0o777;
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
       throw new Error(
@@ -181,15 +259,42 @@ export async function saveAgyConfig(
     }
     base = parsed as Record<string, unknown>;
   }
-  await mkdir(path.dirname(configPath), { recursive: true });
   const payload = JSON.stringify({ ...base, ...patch }, null, 2) + "\n";
+  if (Buffer.byteLength(payload) > MAX_CONFIG_BYTES) {
+    throw new Error(`Cannot update agy config: the new file exceeds the ${MAX_CONFIG_BYTES}-byte limit.`);
+  }
   // Write-then-rename: an in-place write interrupted mid-stream leaves
   // truncated JSON, which loadAgyConfig now treats as a permission-relevant
   // failure. rename is atomic within a filesystem, so readers see either the
   // old file or the complete new one.
   const staged = `${configPath}.${process.pid}.${randomUUID()}.tmp`;
-  await writeFile(staged, payload, { encoding: "utf8" });
-  await rename(staged, configPath);
+  const file = await open(staged, "wx", 0o600);
+  try {
+    try {
+      await file.writeFile(payload, "utf8");
+      // Preserve the mode of the same inode we read, not a later path lookup.
+      if (existingMode !== undefined) await file.chmod(existingMode);
+    } finally {
+      await file.close();
+    }
+    await replaceConfigFile(staged, configPath);
+  } finally {
+    await unlink(staged).catch(() => undefined);
+  }
+}
+
+/** A Windows reader or filesystem scanner can briefly block replacement. */
+async function replaceConfigFile(staged: string, target: string): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await rename(staged, target);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (attempt >= CONFIG_RENAME_MAX_ATTEMPTS || (code !== "EPERM" && code !== "EACCES" && code !== "EBUSY")) throw error;
+      await delay(CONFIG_WRITE_RETRY_MS);
+    }
+  }
 }
 
 const cachedCommandAliases = new Map<string, { at: number; alias?: AgyModel }>();

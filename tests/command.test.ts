@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readdir, readFile, stat as statFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat as statFile, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
@@ -68,6 +68,7 @@ describe("/agy command", () => {
       "agents",
       "agent=",
       "doctor",
+      "lean",
       "context=summary",
       "timeout=10m",
     ]) {
@@ -86,6 +87,8 @@ describe("/agy command", () => {
     assert.ok(!afterUsage.includes("sonnet"));
     assert.ok(!afterUsage.includes("timeout=10m"));
 
+    assert.deepEqual(getCompletions!("lean ")!.map((c) => c.value), ["lean on", "lean off", "lean status"]);
+    assert.deepEqual(getCompletions!("lean OF")!.map((c) => c.value), ["lean off"]);
     assert.equal(getCompletions!("plan flash review the diff"), null);
   });
 
@@ -398,8 +401,8 @@ describe("/agy command", () => {
 });
 
 
-describe("/agy bridge", () => {
-  async function runBridge(
+describe("/agy provider settings", () => {
+  async function runProviderCommand(
     commandArgs: string,
     agentDir: string,
   ): Promise<Array<[string, string | undefined]>> {
@@ -435,15 +438,15 @@ describe("/agy bridge", () => {
 
   it("toggles the bridge off and on through config", async () => {
     const agentDir = await mkdtemp(path.join(os.tmpdir(), "pi-agy-bridge-cmd-"));
-    let notifications = await runBridge("bridge off", agentDir);
+    let notifications = await runProviderCommand("bridge off", agentDir);
     assert.ok(notifications.some(([message]) => message.includes("bridge off")));
     assert.deepEqual(
       JSON.parse(await readFile(path.join(agentDir, "agy-config.json"), "utf8")),
       { providerBridge: false },
     );
-    notifications = await runBridge("bridge", agentDir);
+    notifications = await runProviderCommand("bridge", agentDir);
     assert.ok(notifications.some(([message]) => message.includes("Provider bridge: off")));
-    notifications = await runBridge("bridge on", agentDir);
+    notifications = await runProviderCommand("bridge on", agentDir);
     assert.ok(notifications.some(([message]) => message.includes("bridge on")));
     assert.deepEqual(
       JSON.parse(await readFile(path.join(agentDir, "agy-config.json"), "utf8")),
@@ -453,8 +456,65 @@ describe("/agy bridge", () => {
 
   it("rejects unknown bridge arguments", async () => {
     const agentDir = await mkdtemp(path.join(os.tmpdir(), "pi-agy-bridge-cmd-"));
-    const notifications = await runBridge("bridge sideways", agentDir);
+    const notifications = await runProviderCommand("bridge sideways", agentDir);
     assert.deepEqual(notifications, [["agy: bridge takes on, off, or no argument (status)", "error"]]);
+  });
+
+  it("toggles lean mode without changing bridge or permission settings", async (t) => {
+    const agentDir = await mkdtemp(path.join(os.tmpdir(), "pi-agy-lean-cmd-"));
+    t.after(() => rm(agentDir, { recursive: true, force: true }));
+    const configPath = path.join(agentDir, "agy-config.json");
+    const before = { skipPermissions: false, extra: "preserved" };
+    await writeFile(configPath, JSON.stringify(before));
+    assert.match((await runProviderCommand("lean", agentDir))[0][0], /off \(stock profile\)/);
+    assert.match((await runProviderCommand("lean ON", agentDir))[0][0], /switching profiles starts a new agy conversation/);
+    assert.deepEqual(JSON.parse(await readFile(configPath, "utf8")), { ...before, providerLean: true });
+    assert.match((await runProviderCommand("lean status", agentDir))[0][0], /on \(experimental\)/);
+    await runProviderCommand("lean off", agentDir);
+    assert.deepEqual(JSON.parse(await readFile(configPath, "utf8")), { ...before, providerLean: false });
+  });
+
+  it("leaves the bridge disabled when lean is requested and explains a blocked profile", async (t) => {
+    const agentDir = await mkdtemp(path.join(os.tmpdir(), "pi-agy-lean-cmd-"));
+    t.after(() => rm(agentDir, { recursive: true, force: true }));
+    const configPath = path.join(agentDir, "agy-config.json");
+    await writeFile(configPath, '{"providerBridge":false}');
+    const [[error, level]] = await runProviderCommand("lean on", agentDir);
+    assert.equal(level, "error");
+    assert.match(error, /Run \/agy bridge on first/);
+    assert.equal(await readFile(configPath, "utf8"), '{"providerBridge":false}');
+    await writeFile(configPath, '{"providerLean":true}');
+    assert.match((await runProviderCommand("bridge off", agentDir))[0][0], /Lean provider turns are blocked/);
+    const [[warning, warningLevel]] = await runProviderCommand("lean status", agentDir);
+    assert.match(warning, /on \(blocked/);
+    assert.equal(warningLevel, "warning");
+    await runProviderCommand("lean off", agentDir);
+    assert.deepEqual(JSON.parse(await readFile(configPath, "utf8")), { providerLean: false, providerBridge: false });
+  });
+
+  it("repairs an invalid providerLean value with lean off", async (t) => {
+    const agentDir = await mkdtemp(path.join(os.tmpdir(), "pi-agy-lean-cmd-"));
+    t.after(() => rm(agentDir, { recursive: true, force: true }));
+    const configPath = path.join(agentDir, "agy-config.json");
+    await writeFile(configPath, '{"providerLean":"true","providerBridge":false,"extra":"kept"}');
+    await runProviderCommand("lean off", agentDir);
+    assert.deepEqual(JSON.parse(await readFile(configPath, "utf8")), {
+      providerLean: false, providerBridge: false, extra: "kept",
+    });
+  });
+
+  it("rejects invalid lean arguments and preserves an unreadable config", async (t) => {
+    const agentDir = await mkdtemp(path.join(os.tmpdir(), "pi-agy-lean-cmd-"));
+    t.after(() => rm(agentDir, { recursive: true, force: true }));
+    const configPath = path.join(agentDir, "agy-config.json");
+    await writeFile(configPath, "{broken");
+    assert.match((await runProviderCommand("lean on off", agentDir))[0][0], /takes on, off/);
+    assert.match((await runProviderCommand("lean on", agentDir))[0][0], /see \/agy doctor/);
+    assert.equal(await readFile(configPath, "utf8"), "{broken");
+    const [[bridgeStatus, level]] = await runProviderCommand("bridge status", agentDir);
+    assert.match(bridgeStatus, /Provider bridge: unknown \(invalid config/);
+    assert.doesNotMatch(bridgeStatus, /starts on the next provider turn/);
+    assert.equal(level, "warning");
   });
 });
 

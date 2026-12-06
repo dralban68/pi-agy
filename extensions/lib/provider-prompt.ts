@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { chmod, lstat, mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 
@@ -150,8 +150,9 @@ function decodeImageData(data: string): Buffer | undefined {
   }
 }
 
-/** Process-stable staging root (0700): per-workspace subdirs, per-turn files. */
+/** Stable staging root (0700), normally shared across Pi processes. */
 let imageStagingRoot: string | undefined;
+const privateStagingRoots = new Set<string>();
 
 /** Live staging dirs (teardown sweep; per-turn cleanup disposes handles). */
 const liveStagingDirs = new Set<string>();
@@ -181,6 +182,7 @@ export async function ensureImageStagingRoot(workspaceDir?: string): Promise<str
 const STAGING_ROOT_NAME = "pi-agy-images";
 /** Leftovers older than this are swept when a process first resolves the root. */
 const STAGING_SWEEP_MS = 24 * 60 * 60_000;
+const STAGING_DIR_NAME = /^[a-f0-9]{16}$/;
 
 /**
  * Resolve (creating once) the staging root that workspace scopes live in.
@@ -210,30 +212,36 @@ async function ensureSharedImageStagingRoot(): Promise<string> {
     await sweepStaleStaging(stable);
   } catch {
     // Never write through a path this user does not own.
-    imageStagingRoot = await mkdtemp(path.join(os.tmpdir(), `${STAGING_ROOT_NAME}-`));
-    await chmod(imageStagingRoot, 0o700).catch(() => undefined);
+    const fallback = await mkdtemp(path.join(os.tmpdir(), `${STAGING_ROOT_NAME}-`));
+    privateStagingRoots.add(fallback);
+    imageStagingRoot = fallback;
+    await chmod(fallback, 0o700).catch(() => undefined);
   }
   return imageStagingRoot;
 }
 
 /**
- * Drop workspace scopes nothing has touched for a day. A fixed root would
- * otherwise accumulate one directory per workspace forever, which the old
- * per-process root did too, just less visibly. A live turn keeps its scope's
- * mtime fresh, and a parked turn cannot outlive 30 minutes.
+ * Reap individual abandoned turns, not reusable workspace scopes. A scope
+ * can gain a new turn at any moment; per-turn paths are random and never reused.
  */
 async function sweepStaleStaging(root: string): Promise<void> {
+  const cutoff = Date.now() - STAGING_SWEEP_MS;
   try {
-    const entries = await readdir(root, { withFileTypes: true });
-    const now = Date.now();
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      const target = path.join(root, entry.name);
-      try {
-        const info = await stat(target);
-        if (now - info.mtimeMs > STAGING_SWEEP_MS) await rm(target, { recursive: true, force: true });
-      } catch {
-        // Another process may be reaping it already.
+    const scopes = await readdir(root, { withFileTypes: true });
+    for (const scope of scopes) {
+      if (!scope.isDirectory() || !STAGING_DIR_NAME.test(scope.name)) continue;
+      const scopePath = path.join(root, scope.name);
+      const turns = await readdir(scopePath, { withFileTypes: true }).catch(() => []);
+      for (const turn of turns) {
+        if (!turn.isDirectory() || !STAGING_DIR_NAME.test(turn.name)) continue;
+        const target = path.join(scopePath, turn.name);
+        if (liveStagingDirs.has(target)) continue;
+        try {
+          const info = await lstat(target);
+          if (info.isDirectory() && info.mtimeMs < cutoff) await rm(target, { recursive: true, force: true });
+        } catch {
+          // Another process may be reaping it already.
+        }
       }
     }
   } catch {
@@ -300,16 +308,15 @@ export async function stageImages(
   return { dir, paths, cleanup };
 }
 
-/** Remove every staging dir and the root (teardown, tests). */
+/** Remove this process's staging without touching the shared workspace roots. */
 export async function clearImageStaging(): Promise<void> {
   const dirs = [...liveStagingDirs];
+  const privateRoots = [...privateStagingRoots];
   liveStagingDirs.clear();
+  privateStagingRoots.clear();
+  resetImageStagingRoot();
   await Promise.all(dirs.map((dir) => rm(dir, { recursive: true, force: true }).catch(() => undefined)));
-  if (imageStagingRoot) {
-    const root = imageStagingRoot;
-    imageStagingRoot = undefined;
-    await rm(root, { recursive: true, force: true }).catch(() => undefined);
-  }
+  await Promise.all(privateRoots.map((root) => rm(root, { recursive: true, force: true }).catch(() => undefined)));
 }
 
 function formatHistoryEntry(
@@ -395,6 +402,7 @@ export function transcriptFingerprint(messages: readonly ProviderTranscriptMessa
 }
 
 export interface RenderProviderPromptOptions {
+  bridgeEnabled?: boolean;
   /** Active bridged Pi tool names exposed via the pi-agy-tools MCP server. */
   bridgedToolNames?: readonly string[];
 }
@@ -416,12 +424,16 @@ export function renderProviderPrompt(
   if (systemPrompt?.trim()) {
     lines.push("System instructions:", clip(systemPrompt.trim(), MAX_SYSTEM_CHARS), "");
   }
-  if (options?.bridgedToolNames && options.bridgedToolNames.length > 0) {
+  if (options?.bridgeEnabled === false) {
+    lines.push("The Pi tool bridge is disabled for this turn. Do not call pi-agy-tools MCP tools.", "");
+  } else if (options?.bridgedToolNames && options.bridgedToolNames.length > 0) {
     lines.push(
       `Pi tool bridge (pi-agy-tools MCP server): ${options.bridgedToolNames.join(", ")}.`,
       "Prefer these pi-agy-tools MCP tools over built-in workspace file/shell tools so Pi can render native tool cards, run approval gates, and track touched files.",
       "",
     );
+  } else if (options?.bridgeEnabled) {
+    lines.push("The Pi tool bridge is enabled, but no workspace Pi tools are exposed for this turn.", "");
   }
   const history = messages.slice(0, -1);
   const rendered: string[] = [];

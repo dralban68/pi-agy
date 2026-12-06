@@ -15,7 +15,7 @@ import { getSession } from "./lib/sessions.js";
 
 import { MODEL_ALIASES, MODEL_KEYS, MODE_KEYS, parseAgyCommandArgs } from "./lib/command-args.js";
 import { executeConfirmedRun, MODE_OPTIONS, optionKey, runSessionsPicker, type InteractiveRun } from "./command-run.js";
-import { showAgents, showBridge, showDoctor, showSetup, showUsage } from "./command-info.js";
+import { showAgents, showBridge, showDoctor, showLean, showSetup, showUsage } from "./command-info.js";
 
 export { parseAgyCommandArgs, type AgyCommandArgs } from "./lib/command-args.js";
 
@@ -33,7 +33,7 @@ export function registerAgyCommand(pi: ExtensionAPI): void {
 
   pi.registerCommand("agy", {
     description:
-      "Run agy directly: /agy [mode] [model|model=id] [agent=name] [continue] [context=summary|recent] [timeout=10m] <prompt>; /agy setup checks the CLI and waits for sign-in; /agy agents lists custom agents.",
+      "Run agy directly: /agy [mode] [model|model=id] [agent=name] [continue] [context=summary|recent] [timeout=10m] <prompt>; /agy setup checks the CLI and waits for sign-in; /agy lean toggles experimental provider lean mode; /agy agents lists custom agents.",
     getArgumentCompletions: (prefix: string) => {
       const exactPrefix = /(?:^|\s)model=(\S*)$/.exec(prefix);
       if (exactPrefix) {
@@ -43,6 +43,12 @@ export function registerAgyCommand(pi: ExtensionAPI): void {
         return (rosters.get(completionCwd ?? "")?.ids ?? [])
           .filter(id => id.startsWith(exactPrefix[1]))
           .map(id => ({ value: `${beforeId}${id}`, label: `${id} (last successful discovery)` }));
+      }
+      const leanOption = /^lean\s+(\S*)$/i.exec(prefix);
+      if (leanOption) {
+        return ["on", "off", "status"]
+          .filter(option => option.startsWith(leanOption[1].toLowerCase()))
+          .map(option => ({ value: `lean ${option}`, label: option }));
       }
       const tokens = prefix.trim().split(/\s+/).filter(Boolean);
       const p = prefix.toLowerCase();
@@ -88,6 +94,7 @@ export function registerAgyCommand(pi: ExtensionAPI): void {
           "usage",
           "quota",
           "bridge",
+          "lean",
           "context=summary",
           "context=recent",
           "timeout=10m",
@@ -153,6 +160,12 @@ export function registerAgyCommand(pi: ExtensionAPI): void {
       const bridgeMatch = /^bridge(?:\s+(\S+))?$/.exec(command);
       if (bridgeMatch) {
         await showBridge(ctx, bridgeMatch[1]);
+        return;
+      }
+
+      const leanMatch = /^lean(?:\s+([^\n]+))?$/.exec(command);
+      if (leanMatch) {
+        await showLean(ctx, leanMatch[1]);
         return;
       }
 
