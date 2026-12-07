@@ -116,7 +116,14 @@ try {
   evidence.deniedTurn = {
     text: deniedTurn.outcome.text.trim().slice(0, 200),
     deniedActions: deniedTurn.outcome.deniedActions ?? null,
+    // agy reports a deny-rule refusal only in its step error, so this is the
+    // field that proves the refusal is seen at all.
+    nativeDenials: deniedTurn.outcome.nativeDenials ?? null,
   };
+  assert.ok(
+    deniedTurn.outcome.nativeDenials?.some((denial) => denial.action === "run_command"),
+    "the refused native run_command was not recorded",
+  );
   assert.equal(
     await exists(denied),
     false,
