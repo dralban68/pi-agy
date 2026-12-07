@@ -5,6 +5,7 @@ import { chmod, mkdir, mkdtemp, readdir, readFile, stat as statFile, writeFile }
 import * as os from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
 import { describe, it, mock } from "node:test";
 import type {
   ExtensionAPI,
@@ -985,6 +986,31 @@ describe("shared executor", () => {
       assert.deepEqual(result.details.denied_actions, [
         { action: "command", display_name: "Run Command" },
       ]);
+    });
+  });
+
+  it("surfaces a native tool that a deny rule refused", async () => {
+    // The captured turn: agy refuses run_command under the deny document and
+    // still ends as SUCCESS, so `denied_actions` stays empty.
+    const raw = await readFile(
+      path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "agy-corpus", "stream-denied-command.jsonl"),
+      "utf8",
+    );
+    await withFakeAgy(raw, async () => {
+      resetPreflightCache();
+      const result = await executeAgyTask(
+        {
+          prompt: "run a command",
+          mode: "plan",
+          dir: process.cwd(),
+          timeout_ms: 60_000,
+          new_session: true,
+          stream: true,
+        },
+        undefined,
+      );
+      assert.match(result.text, /Unable to run/);
+      assert.match(result.text, /## agy refused native tools\nprintf CORPUS-DENIED-OK \(run_command\)/);
     });
   });
 

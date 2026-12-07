@@ -430,7 +430,12 @@ export function renderProviderPrompt(
     lines.push(
       `Pi tool bridge (pi-agy-tools MCP server): ${options.bridgedToolNames.join(", ")}.`,
       "Prefer these pi-agy-tools MCP tools over built-in workspace file/shell tools so Pi can render native tool cards, run approval gates, and track touched files.",
-      "If one of them is missing from your toolset, use agy's own built-in tools for that step instead of stopping, and say that the bridge was unavailable.",
+      // Keyed to the server, because server presence is what follows the deny
+      // policy: a bridge pi-agy cannot use is launched without it and without
+      // the deny document. Telling agy to fall back to its native shell
+      // unconditionally sent it into a refused `run_command` on every healthy
+      // bridge, and the turn then read as blocked.
+      "If a bridged tool you need is missing while the pi-agy-tools server is in your toolset, agy's own shell and write tools are denied for this turn: name the missing tool and why you needed it instead of substituting a native one. If the server itself is absent, say that the bridge was unavailable and continue with the tools you do have.",
       "",
     );
   } else if (options?.bridgeEnabled) {

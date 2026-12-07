@@ -12,11 +12,13 @@ import {
   describeProviderBridges,
   getProviderDriver,
   getProviderStatus,
+  nativeDenialNote,
   peekProviderDriver,
   resetProviderBridges,
 } from "../extensions/lib/provider.js";
 import { BRIDGE_TOKEN_HEADER, DEFAULT_PARK_ESCALATE_MS } from "../extensions/lib/provider-mcp.js";
 import { afterEach, describe, it, mock } from "node:test";
+import { fileURLToPath } from "node:url";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat as statPath, symlink, utimes, writeFile } from "node:fs/promises";
 
 import {
@@ -131,6 +133,19 @@ describe("bridge degradation", () => {
     assert.match(note, /\/agy doctor/);
     assert.match(note, /restarting Pi/);
   });
+
+  it("names a refused native tool and the bridge state behind it", () => {
+    const denials = [{ action: "run_command", display_name: "git diff --stat" }];
+    const attached = nativeDenialNote({ denials, bridge: { toolCount: 9, toolsListed: 2 } });
+    assert.match(attached, /agy's native run_command was refused/);
+    assert.match(attached, /bridged Pi tool/);
+    assert.match(attached, /serving its 9-tool catalog/);
+    const unattached = nativeDenialNote({ denials, bridge: { toolCount: 9, toolsListed: 0 } });
+    assert.match(unattached, /never served its catalog/);
+    assert.match(unattached, /\/agy doctor/);
+    assert.match(unattached, /\/agy bridge off/);
+    assert.match(unattached, /without Pi's approvals and diffs/);
+  });
 });
 
 describe("provider prompt rendering", () => {
@@ -167,6 +182,13 @@ describe("provider prompt rendering", () => {
     });
     assert.match(prompt, /Pi tool bridge \(pi-agy-tools MCP server\): read, bash, edit/);
     assert.match(prompt, /Prefer these pi-agy-tools MCP tools/);
+    // A bridged turn denies agy's native shell and write tools, so the prompt
+    // must not send agy into them: it names the missing tool instead, and
+    // only suggests native tools for the case where the server itself is
+    // absent (the degraded turn pi-agy launches without the deny document).
+    assert.match(prompt, /agy's own shell and write tools are denied for this turn/);
+    assert.match(prompt, /instead of substituting a native one/);
+    assert.match(prompt, /If the server itself is absent/);
   });
 
   it("renders compact delta prompts for resumed turns", () => {
@@ -2547,6 +2569,34 @@ describe("provider default runner", () => {
       const launches = await readFakeAgyArgs(bin);
       const recoveredLaunch = launches[launches.length - 1];
       assert.ok(recoveredLaunch.includes("--settings"), "retry must launch with the Pi tool policy");
+    });
+  });
+
+  it("reports a refused native call instead of letting the model carry it alone", async (t) => {
+    // The captured turn: agy refuses run_command under the deny document, then
+    // ends as SUCCESS with prose that names neither the policy nor the bridge.
+    const raw = await readFile(
+      path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "agy-corpus", "stream-denied-command.jsonl"),
+      "utf8",
+    );
+    const dir = await mkdtemp(path.join(os.tmpdir(), "pi-agy-native-denial-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    await withFakeAgy(raw, async () => {
+      const result = await expectRunResult(getProviderRunner(dir).run({
+        fullModel: "gemini-3.8-flash",
+        prompt: "fixed fixture",
+        dir,
+        signal: new AbortController().signal,
+        timeoutMs: 30_000,
+        skipPermissions: true,
+        bridgedTools: [],
+      }));
+      assert.match(result.text, /permission denied/);
+      const warnings = result.warnings?.join("\n") ?? "";
+      assert.match(warnings, /agy's native run_command was refused by this turn's Pi tool policy/);
+      // The fake agy never contacts the bridge, which is the stranded case.
+      assert.match(warnings, /never served its catalog/);
+      assert.match(warnings, /\/agy bridge off/);
     });
   });
 

@@ -212,6 +212,8 @@ export interface ProviderTurnResult {
   /** Bounded agy tool-activity labels observed during the turn. */
   activity: string[];
   deniedActions?: Array<{ action?: string; display_name?: string }>;
+  /** Native tool calls agy's permission check refused during the turn. */
+  nativeDenials?: Array<{ action?: string; display_name?: string }>;
   /** Degradations the user must know about, shown after the answer. */
   warnings?: string[];
   /** Validated per-turn native usage delta, when available. */
@@ -262,6 +264,16 @@ export function getProviderRunner(dir: string): ProviderTurnRunner {
     if (result.kind === "parked") return { ...result, ownership: owned };
     release(owned, new Error("agy provider operation completed"));
     if (owned.warning) result.result.warnings = [...(result.result.warnings ?? []), owned.warning];
+    // A refused native call is the failure mode this policy exists to avoid
+    // producing silently: agy's own result envelope reports SUCCESS for it, so
+    // the only evidence is the step error. Name the path out of it.
+    const nativeDenials = result.result.nativeDenials;
+    if (nativeDenials?.length) {
+      result.result.warnings = [
+        ...(result.result.warnings ?? []),
+        nativeDenialNote({ denials: nativeDenials, bridge: owned.bridge?.describe() }),
+      ];
+    }
     return result;
   };
   const runner: ProviderTurnRunner = {
@@ -570,6 +582,38 @@ export function bridgeUnavailableNote(input: {
     `the Pi tool bridge is unusable for ${input.dir} (${input.reason}), so this turn ran with ` +
     "agy's own file and shell tools and Pi's approvals and diffs did not apply to them. " +
     "Run /agy doctor; after an extension update, restarting Pi reloads the bridge."
+  );
+}
+
+/**
+ * What the user is told when agy's own `run_command`/`write_file` was refused
+ * during a bridged turn.
+ *
+ * The refusal itself is invisible to Pi otherwise. agy ends such a run with
+ * `status: SUCCESS` and no `denied_actions` (captured in
+ * `tests/fixtures/agy-corpus/stream-denied-command.jsonl`), so the model's own
+ * "I am blocked" prose was the only trace, and it named neither the deny rule
+ * nor the bridge. The bridge's catalog count decides which of the two states
+ * the turn was in: agy attached and lost the work, or agy never attached and
+ * had nothing to run the step with.
+ */
+export function nativeDenialNote(input: {
+  denials: Array<{ action?: string; display_name?: string }>;
+  bridge?: { toolCount: number; toolsListed: number };
+}): string {
+  const names = [...new Set(input.denials.map((denial) => denial.action ?? "a native tool"))];
+  const refused = names.length === 1 ? names[0] : names.join(", ");
+  const head = `agy's native ${refused} was refused by this turn's Pi tool policy (a bridged turn denies agy's own shell and write tools)`;
+  if (!input.bridge) return `${head}. Run /agy doctor.`;
+  if (input.bridge.toolsListed > 0) {
+    return (
+      `${head}, so the step has to run through a bridged Pi tool. ` +
+      `The pi-agy-tools bridge is serving its ${input.bridge.toolCount}-tool catalog; check that the model can call it before retrying.`
+    );
+  }
+  return (
+    `${head}, and the pi-agy-tools bridge never served its catalog (0 tools/list requests), so agy had no tool to run the step with. ` +
+    "Run /agy doctor; /agy bridge off runs the turn on agy's own tools instead, without Pi's approvals and diffs."
   );
 }
 

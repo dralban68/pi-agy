@@ -5,6 +5,12 @@ reasoning belong in the commit body. Group by release only; themed subsections a
 for releases big enough to need them.
 -->
 
+## Unreleased
+
+- A turn in which agy's own shell or file-write call was refused now says so after the answer, names the refused tool, and distinguishes a bridge that served its catalog from one agy never attached to. Previously agy ended such a turn as a success and the refusal appeared only as the model's own "I am blocked" prose.
+- The provider prompt no longer tells agy to fall back to its own shell and write tools while a bridged turn denies them; it names the missing bridged tool instead, and only suggests native tools when the bridge itself is absent.
+- A delegation run that denies agy's native shell or write tools now reports the refused calls under `agy refused native tools`; agy reports them only in its step error and still ends the run as a success.
+
 ## 0.10.1
 
 - A turn with an unusable Pi tool bridge runs on agy’s own file and shell tools and reports the degradation after the answer, instead of refusing the turn.

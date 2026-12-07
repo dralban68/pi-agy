@@ -22,6 +22,7 @@ import {
   appendStreamChunk,
   finalizeRunResult,
   MAX_STREAM_LINE_BYTES,
+  nativeDenialFromStep,
   parseStreamLine,
   type AgyRunResult,
   type AgyStreamLine,
@@ -459,6 +460,61 @@ describe("agy protocol corpus: replay", () => {
       }
     });
   }
+});
+
+describe("agy protocol corpus: native tool denials", () => {
+  // agy reports a refused native tool in the step error and then ends the run
+  // as SUCCESS with no `denied_actions`, so a bridged turn lost the only
+  // evidence that its deny policy fired and the model reported being blocked.
+  it("records a refused run_command that the result envelope calls a success", async () => {
+    const raw = await readFile(path.join(CORPUS_DIR, "stream-denied-command.jsonl"), "utf8");
+    const facts = replay(raw);
+    assert.equal(facts.result.terminal_status, "SUCCESS");
+    assert.equal(facts.result.denied_actions, undefined, "the envelope carries no denied_actions");
+    assert.deepEqual(facts.result.native_denials, [
+      { action: "run_command", display_name: "printf CORPUS-DENIED-OK" },
+    ]);
+  });
+
+  it("records a refused write_file with its target", async () => {
+    const raw = await readFile(path.join(CORPUS_DIR, "stream-denied-write.jsonl"), "utf8");
+    const facts = replay(raw);
+    assert.deepEqual(facts.result.native_denials, [
+      { action: "write_file", display_name: "/workspace/denied.txt" },
+    ]);
+  });
+
+  it("keeps other tool errors and duplicate refusals out of the list", () => {
+    const failed = nativeDenialFromStep({
+      state: "ERROR",
+      step_type: "tool",
+      tool_name: "run_command",
+      tool_info: { error: { message: "command exited with status 1" } },
+    });
+    assert.equal(failed, undefined);
+    const active = nativeDenialFromStep({
+      state: "ACTIVE",
+      step_type: "tool",
+      tool_name: "run_command",
+      tool_info: { error: { message: "Permission denied for unsandboxed(x). Matches user-configured deny rule." } },
+    });
+    assert.equal(active, undefined, "only a finished step carries a verdict");
+    const denial: AgyStreamLine = {
+      event: "step_update",
+      step_update: {
+        state: "ERROR",
+        step_type: "tool",
+        tool_name: "run_command",
+        tool_info: {
+          parameters: { CommandLine: "printf twice" },
+          error: { message: "Permission denied for unsandboxed(printf twice). Matches user-configured deny rule." },
+        },
+      },
+    };
+    const once = accumulateRunResult(denial, { response: "" });
+    const twice = accumulateRunResult(denial, once);
+    assert.equal(twice.native_denials?.length, 1);
+  });
 });
 
 describe("agy protocol corpus: unmodeled protocol surface", () => {

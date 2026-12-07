@@ -88,6 +88,15 @@ export interface AgyRunResult {
   terminal_error?: string;
   /** Bounded permission refusals reported by headless agy. */
   denied_actions?: AgyDeniedAction[];
+  /**
+   * Native tool calls agy's permission check refused during the run.
+   *
+   * Derived from `step_update` tool errors, not from `denied_actions`: the
+   * captured corpus shows a refused `run_command`/`write_file` ending in
+   * `result.status = SUCCESS` with the denial only in the step error, so
+   * `denied_actions` stayed empty and nothing reported the refusal.
+   */
+  native_denials?: AgyDeniedAction[];
   conversation_id?: string;
   usage?: AgyUsage;
   duration_seconds?: number;
@@ -278,6 +287,14 @@ function capTerminalError(error: string): string {
 
 const MAX_DENIED_ACTIONS = 32;
 const MAX_DENIED_ACTION_CHARS = 120;
+const MAX_NATIVE_DENIALS = 8;
+/**
+ * agy's own wording for a refusal by the permission policy. Captured on
+ * 1.5.25 for `command(*)` ("permission check failed for unsandboxed …")
+ * and `write_file(*)` ("permission check failed for write_file …"), both
+ * ending in "Matches user-configured deny rule."
+ */
+const NATIVE_DENIAL_PATTERN = /permission denied[\s\S]*matches (?:a )?user-configured deny rule/i;
 
 function cleanDeniedActionField(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
@@ -287,6 +304,18 @@ function cleanDeniedActionField(value: unknown): string | undefined {
     .trim()
     .slice(0, MAX_DENIED_ACTION_CHARS);
   return clean || undefined;
+}
+
+/** The tool and target of a refused native call, when this step is one. */
+export function nativeDenialFromStep(step: AgyStepUpdate): AgyDeniedAction | undefined {
+  if (step.state !== "ERROR") return undefined;
+  const message = step.tool_info?.error?.message;
+  if (typeof message !== "string" || !NATIVE_DENIAL_PATTERN.test(message)) return undefined;
+  const action = cleanDeniedActionField(step.tool_name ?? step.tool_info?.name);
+  if (!action) return undefined;
+  const parameters = step.tool_info?.parameters ?? {};
+  const target = cleanDeniedActionField(parameters.CommandLine ?? parameters.Path ?? parameters.TargetFile);
+  return { action, ...(target ? { display_name: target } : {}) };
 }
 
 export function normalizeAgyDeniedActions(value: unknown): AgyDeniedAction[] | undefined {
@@ -372,7 +401,18 @@ export function accumulateRunResult(parsed: AgyStreamLine, current: AgyRunResult
 
   const step = parsed.step_update;
   if (typeof step?.conversation_id === "string") next.conversation_id = step.conversation_id;
-  if (step) next.subagents = observeAgySubagents(next.subagents, step);
+  if (step) {
+    next.subagents = observeAgySubagents(next.subagents, step);
+    const nativeDenial = nativeDenialFromStep(step);
+    if (nativeDenial) {
+      const known = next.native_denials ?? [];
+      const key = `${nativeDenial.action ?? ""}\u0000${nativeDenial.display_name ?? ""}`;
+      if (!known.some((entry) => `${entry.action ?? ""}\u0000${entry.display_name ?? ""}` === key) &&
+          known.length < MAX_NATIVE_DENIALS) {
+        next.native_denials = [...known, nativeDenial];
+      }
+    }
+  }
 
   if (parsed.result) {
     copyStructuredOutput(next, parsed.result);

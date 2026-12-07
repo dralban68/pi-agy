@@ -284,6 +284,12 @@ export async function executeAgyTask(
         if (run.denied_actions?.length) {
           text = `${text}\n\n## agy denied actions\n${summarizeAgyDeniedActions(run.denied_actions)}`;
         }
+        // agy reports a refused native tool only in its step error and still
+        // ends the run as SUCCESS, so a no-bypass delegation would otherwise be
+        // told nothing about the call its own deny document refused.
+        if (run.native_denials?.length) {
+          text = `${text}\n\n## agy refused native tools\n${summarizeAgyDeniedActions(run.native_denials)}`;
+        }
         const subagentSummary = formatAgySubagentObservations(run.subagents);
         if (subagentSummary) text = `${text}\n\n## ${subagentSummary}`;
         const quotaSummary = quota?.models.length

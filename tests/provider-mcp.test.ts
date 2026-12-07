@@ -277,6 +277,23 @@ describe("MCP bridge", () => {
     });
   });
 
+  it("counts catalog requests so a turn can tell whether agy attached", async () => {
+    await withIsolatedAgentDir(async () => {
+      const dir = await mkdtemp(path.join(os.tmpdir(), "pi-agy-mcp-dir-"));
+      const handle = await startBridge(dir);
+      assert.equal(handle.describe().toolsListed, 0, "a bridge nobody attached to serves no catalog");
+      const client = await connectClient(handle.url, await readToken(handle.configDir));
+      try {
+        await client.listTools();
+        assert.equal(handle.describe().toolsListed, 1);
+        await client.listTools();
+        assert.equal(handle.describe().toolsListed, 2);
+      } finally {
+        await client.close();
+      }
+    });
+  });
+
   it("reports quota through the read-only CLI command", async (t) => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "pi-agy-mcp-quota-"));
     t.after(() => rm(dir, { recursive: true, force: true }));

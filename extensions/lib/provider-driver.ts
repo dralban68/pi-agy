@@ -98,6 +98,8 @@ export interface ProviderDriverOutcome {
   conversationId?: string;
   activity: string[];
   deniedActions?: Array<{ action?: string; display_name?: string }>;
+  /** Native tool calls refused by agy's permission check during this phase. */
+  nativeDenials?: Array<{ action?: string; display_name?: string }>;
   /** Validated per-turn native usage delta, when a same-generation baseline is known. */
   usage?: NormalizedProviderUsage;
   /** Cumulative conversation usage after this turn, for the session store. */
@@ -934,6 +936,7 @@ export class AgyProviderDriver {
         conversationId: turn.runResult.conversation_id,
         activity: turn.activity,
         deniedActions: turn.runResult.denied_actions,
+        nativeDenials: turn.runResult.native_denials,
         ...(overrides?.usage ? { usage: overrides.usage } : {}),
         ...(overrides?.usageSnapshot ? { usageSnapshot: overrides.usageSnapshot } : {}),
       },

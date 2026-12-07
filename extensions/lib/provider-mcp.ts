@@ -109,7 +109,7 @@ export interface McpBridgeHandle {
    */
   health: () => McpBridgeHealth;
   /** Point-in-time description for status surfaces. */
-  describe: () => { configDir: string; url: string; toolCount: number; catalogError?: string; pendingResults: number; waitingPolls: number; listening: boolean };
+  describe: () => { configDir: string; url: string; toolCount: number; toolsListed: number; catalogError?: string; pendingResults: number; waitingPolls: number; listening: boolean };
 }
 
 export interface BridgePark {
@@ -154,6 +154,10 @@ export async function startMcpBridge(
   const readOnlyTools = createReadOnlyBridgeTools(dir);
   let bridgedTools: BridgeToolDef[] = [];
   let leanDiscovery = false;
+  // Proof of attachment: agy fetches tools/list after connecting to the MCP
+  // server, so a bridged turn with zero listings never had the toolset the
+  // deny policy assumed, which is exactly the stranded case.
+  let toolsListed = 0;
   let parkHandler: BridgeParkHandler | undefined;
   const parks = new Map<string, (result: BridgeToolResult) => void>();
   const escalations = new Map<
@@ -235,7 +239,10 @@ export async function startMcpBridge(
       { capabilities: { tools: {} } },
     );
 
-    mcp.setToolListHandler(() => ({ tools: advertisedTools().tools }));
+    mcp.setToolListHandler(() => {
+      toolsListed += 1;
+      return { tools: advertisedTools().tools };
+    });
 
   mcp.setToolCallHandler(async (request, signal) => {
     try {
@@ -637,6 +644,7 @@ export async function startMcpBridge(
           configDir,
           url: `http://127.0.0.1:${port}${BRIDGE_MCP_PATH}`,
           toolCount: catalog.tools.length,
+          toolsListed,
           ...(catalog.error === undefined ? {} : { catalogError: catalog.error }),
           pendingResults: escalations.size,
           waitingPolls,
