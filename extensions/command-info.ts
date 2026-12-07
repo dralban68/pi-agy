@@ -8,7 +8,7 @@ import {
 } from "./lib/cli.js";
 import { runAgyDoctor } from "./lib/doctor.js";
 import { loadAgyConfig, loadAgyConfigState, saveAgyConfig } from "./lib/config.js";
-import { AGY_PROVIDER_ID, describeProviderBridges, resetProviderBridges } from "./lib/provider.js";
+import { AGY_PROVIDER_ID, describeBridgeListings, describeProviderBridges, resetProviderBridges } from "./lib/provider.js";
 import { createAgySetup } from "./lib/setup.js";
 import { INSTALL_HINT } from "./lib/spawn.js";
 
@@ -106,7 +106,7 @@ export async function showBridge(ctx: ExtensionCommandContext, arg?: string): Pr
         ? `running servers (${running.length}):\n${running
             .map(
               (bridge) =>
-                `- ${bridge.dir} · ${bridge.toolCount ?? 0} tools${bridge.catalogError ? ` · unusable: ${bridge.catalogError}` : ""}`,
+                `- ${bridge.dir} · ${bridge.toolCount ?? 0} tools · ${describeBridgeListings(bridge.toolsListed)}${bridge.catalogError ? ` · unusable: ${bridge.catalogError}` : ""}`,
             )
             .join("\n")}`
         : bridgePolicy === "enabled"

@@ -478,6 +478,8 @@ interface ProviderDiagnostics {
   cacheReadTokens?: number;
   /** Structured denial count only; undefined when the CLI did not report it. */
   deniedActions?: number;
+  /** Native tools agy's own policy refused last turn, by tool name. */
+  nativeDenials?: string[];
 }
 
 /** Runtime startup result, separate from the current configured bridge policy. */
@@ -617,6 +619,19 @@ export function nativeDenialNote(input: {
   );
 }
 
+/**
+ * Whether agy ever fetched the bridge catalog, in words a status line can use.
+ *
+ * A listening bridge with a tool count is not the same as a bridge agy
+ * attached to: the catalog only reaches agy when its MCP client asks for it,
+ * and that request is what the deny policy depends on.
+ */
+export function describeBridgeListings(toolsListed: number | undefined): string {
+  if (toolsListed === undefined) return "agy listing state unknown";
+  if (toolsListed === 0) return "agy has not listed its tools";
+  return `agy listed its tools ${toolsListed} time${toolsListed === 1 ? "" : "s"}`;
+}
+
 /** Retire memoized and in-flight bridges before letting new bridges start. */
 export function resetProviderBridges(): Promise<void> {
   if (bridgeReset) return bridgeReset;
@@ -644,6 +659,8 @@ export interface ProviderBridgeStatus {
   dir: string;
   running: boolean;
   toolCount?: number;
+  /** How many times agy fetched the catalog; 0 means it never attached. */
+  toolsListed?: number;
   /** Set when the running bridge cannot advertise its built-in tool catalog. */
   catalogError?: string;
 }
@@ -660,6 +677,7 @@ export function describeProviderBridges(): ProviderBridgeStatus[] {
         dir,
         running: description?.listening ?? false,
         toolCount: description?.toolCount,
+        toolsListed: description?.toolsListed,
         ...(description?.catalogError === undefined ? {} : { catalogError: description.catalogError }),
       });
     }
@@ -689,7 +707,7 @@ export interface ProviderStatus {
     subagents?: AgySubagentSummary;
   };
   /** Bridge description, when a bridge is running for the directory. */
-  bridge?: { toolCount: number; pendingResults: number; listening: boolean; catalogError?: string };
+  bridge?: { toolCount: number; toolsListed: number; pendingResults: number; listening: boolean; catalogError?: string };
   /** Why the bridge failed to start for this directory, when it did. */
   bridgeFailure?: string;
   /** Suspended turns awaiting Pi tool results. */
@@ -735,6 +753,7 @@ export function getProviderStatus(dir: string): ProviderStatus {
       bridge: description
         ? {
             toolCount: description.toolCount,
+            toolsListed: description.toolsListed,
             pendingResults: description.pendingResults,
             listening: description.listening,
             ...(description.catalogError === undefined ? {} : { catalogError: description.catalogError }),
@@ -1321,6 +1340,13 @@ export function createAgyStreamSimple(
           currentWorkspace.diagnostics = {
             ...turnDiagnostics,
             deniedActions: result.deniedActions?.length,
+            ...(result.nativeDenials?.length
+              ? {
+                  nativeDenials: [
+                    ...new Set(result.nativeDenials.map((denial) => denial.action ?? "native tool")),
+                  ].slice(0, 8),
+                }
+              : {}),
             ...(cacheReadTokens !== undefined && cacheReadTokens > 0 ? { cacheReadTokens } : {}),
           };
         }

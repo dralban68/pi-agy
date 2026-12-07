@@ -9,6 +9,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import {
   bridgeUnavailableNote,
+  describeBridgeListings,
   describeProviderBridges,
   getProviderDriver,
   getProviderStatus,
@@ -1977,7 +1978,43 @@ describe("provider image staging", () => {
   });
 });
 
+describe("provider policy refusals", () => {
+  it("keeps a refused native tool in the workspace diagnostics", async () => {
+    await withIsolatedAgentDir(async () => {
+      await withFakeAgy("", async () => {
+        const dir = await mkdtemp(path.join(os.tmpdir(), "pi-agy-native-diagnostic-"));
+        const factory = createRecordingFactory();
+        const streamSimple = createAgyStreamSimple(factory, {
+          entries: [...TEST_CATALOG],
+          dir,
+          runner: makeStaticRunner(async () => ({
+            text: "Unable to run it: permission denied",
+            truncated: false,
+            activity: [],
+            nativeDenials: [{ action: "run_command", display_name: "git status" }],
+          })),
+        });
+        const start = factory.events.length;
+        streamSimple({ id: "gemini-3-8-flash" }, [userMessage("review and commit")], {});
+        await waitForStreamEnd(factory, start);
+        // The refusal outlives the turn: /agy doctor names it after the block
+        // the user only saw as the model's own prose.
+        assert.deepEqual(getProviderStatus(dir).diagnostics?.nativeDenials, ["run_command"]);
+        const report = await runAgyDoctor(dir);
+        assert.match(report.text, /policy refused run_command last turn/);
+      });
+    });
+  });
+});
+
 describe("provider status", () => {
+  it("words the bridge listing state so a listening bridge is not read as attached", () => {
+    assert.equal(describeBridgeListings(0), "agy has not listed its tools");
+    assert.equal(describeBridgeListings(1), "agy listed its tools 1 time");
+    assert.equal(describeBridgeListings(3), "agy listed its tools 3 times");
+    assert.equal(describeBridgeListings(undefined), "agy listing state unknown");
+  });
+
   it("reports idle state for untouched directories", async () => {
     const { getProviderStatus } = await import("../extensions/lib/provider.js");
     const dir = await mkdtemp(path.join(os.tmpdir(), "pi-agy-status-"));
@@ -2597,6 +2634,12 @@ describe("provider default runner", () => {
       // The fake agy never contacts the bridge, which is the stranded case.
       assert.match(warnings, /never served its catalog/);
       assert.match(warnings, /\/agy bridge off/);
+      // The status surfaces carry the same observation: a listening bridge
+      // that agy never listed is named as such.
+      const status = getProviderStatus(dir);
+      assert.equal(status.bridge?.toolsListed, 0);
+      const report = await runAgyDoctor(dir);
+      assert.match(report.text, /bridge listening \(\d+ tools, agy has not listed its tools[^)]*\)/);
     });
   });
 

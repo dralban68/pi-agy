@@ -14,7 +14,7 @@ import { inspectAgyModelRoster } from "./inspect.js";
 import { getProviderCatalogProvenance } from "./provider-catalog-store.js";
 import { parseProviderCatalog, slugifyProviderId } from "./provider-models.js";
 import { canonicalDir, getDirLockPath } from "./lock.js";
-import { AGY_PROVIDER_ID, getProviderStatus } from "./provider.js";
+import { AGY_PROVIDER_ID, describeBridgeListings, getProviderStatus } from "./provider.js";
 import { getDefaultStorePath, getHistory } from "./sessions.js";
 import { formatSubagentCounts } from "./subagents.js";
 import { detectVerifyCommandSource } from "./verify.js";
@@ -426,7 +426,7 @@ async function providerCheck(cwd: string, signal?: AbortSignal): Promise<AgyDoct
       : status.bridge?.listening
         ? status.bridge.catalogError
           ? `bridge listening but unusable (${status.bridge.toolCount} tools): ${status.bridge.catalogError}`
-          : `bridge listening (${status.bridge.toolCount} tools${status.bridge.pendingResults ? `, ${status.bridge.pendingResults} pending` : ""})`
+          : `bridge listening (${status.bridge.toolCount} tools, ${describeBridgeListings(status.bridge.toolsListed)}${status.bridge.pendingResults ? `, ${status.bridge.pendingResults} pending` : ""})`
         : status.bridge
           ? "bridge started, listener unavailable"
           : "bridge configured, not started");
@@ -449,6 +449,12 @@ async function providerCheck(cwd: string, signal?: AbortSignal): Promise<AgyDoct
       parts.push(diagnostics.deniedActions === undefined
         ? "denied-action count not reported"
         : `${diagnostics.deniedActions} denied action(s) reported last turn`);
+      // Separate from agy's own count: a refusal by pi-agy's session policy
+      // does not appear there, and this is the one the user had to diagnose
+      // from the model's prose alone.
+      if (diagnostics.nativeDenials?.length) {
+        parts.push(`policy refused ${diagnostics.nativeDenials.join(", ")} last turn`);
+      }
     }
     parts.push(catalog.source === "empty"
       ? "catalog empty"
