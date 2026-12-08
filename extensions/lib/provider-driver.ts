@@ -238,7 +238,6 @@ export class AgyProviderDriver {
   private lineBuffer = "";
   /** A discarded oversized record is still arriving: skip to the next newline. */
   private discardingRecord = false;
-  private readonly decoder = new StringDecoder("utf8");
   /**
    * Stdout lines that arrived with no turn to route to (startup chatter,
    * eager single-shot processes). Replayed into the first turn on this
@@ -617,9 +616,11 @@ export class AgyProviderDriver {
       if (generation !== this.generation) return;
       this.log(`stdin-error:${error.message}`);
     });
+    // A worker can exit mid-character; its decoder must not outlive it.
+    const decoder = new StringDecoder("utf8");
     child.stdout?.on("data", (data: Buffer) => {
       if (generation !== this.generation) return;
-      this.onStdout(data);
+      this.onStdout(decoder.write(data));
     });
     const stdio = attachAgentStdio(child, {
       stderrTailBytes: MAX_STDERR_TAIL_BYTES,
@@ -742,10 +743,10 @@ export class AgyProviderDriver {
     }
   }
 
-  private onStdout(data: Buffer): void {
+  private onStdout(text: string): void {
     const chunk = appendStreamChunk(
       this.lineBuffer,
-      this.decoder.write(data),
+      text,
       undefined,
       this.discardingRecord,
     );

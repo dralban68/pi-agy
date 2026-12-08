@@ -152,6 +152,31 @@ it("uses a buffered terminal result even when the input pipe is already closed",
   });
 });
 
+it("does not carry a truncated UTF-8 character into the replacement worker", async () => {
+  let first = true;
+  await withTimingFakeAgy({
+    onSpawn: (args, child) => {
+      if (!args.includes("--input-format")) return;
+      Object.assign(child, { stdin: new PassThrough() });
+      queueMicrotask(() => {
+        if (first) {
+          first = false;
+          child.stdout.write(Buffer.from([0xe2]));
+          child.close(3);
+        } else {
+          child.stdout.write('{"event":"result","result":{"status":"SUCCESS","response":"replacement"}}\n');
+          child.close();
+        }
+      });
+    },
+  }, async () => {
+    const driver = track(new AgyProviderDriver());
+    await assert.rejects(awaitWithWatchdog(driver.turn(profile, turnOptions()), "first worker exit"), /exited mid-turn/);
+    const result = await awaitWithWatchdog(driver.turn(profile, turnOptions()), "replacement worker result");
+    assert.equal(expectDone(result).text, "replacement");
+  });
+});
+
 describe("provider cancelled resume settlement", () => {
   it("rejects an empty pre-aborted resume promptly", async () => {
     await withPersistentFakeAgy(async (controls) => {
