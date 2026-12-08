@@ -41,11 +41,22 @@ try {
   for (const { path: file } of artifact.files) {
     assert.ok(topLevelFiles.has(file) || /^(?:extensions|skills)\//.test(file), `unexpected file in npm tarball: ${file}`);
   }
-  // Pi supplies the peers. An offline install with an empty cache must need
-  // no other package, including dependencies bundled into the tarball.
-  await npm(consumer, ["install", "--no-audit", "--no-fund", "--legacy-peer-deps", "--package-lock", path.join(root, artifact.filename)]);
+  // Pi supplies the peers. Repack the runtime installed by npm ci, then
+  // install the two artifacts offline with an otherwise empty cache.
+  const runtimePackage = "@juanbenjumea/pi-agent-runtime";
+  const manifest = JSON.parse(await readFile(path.join(repo, "package.json"), "utf8"));
+  const pin = manifest.dependencies[runtimePackage];
+  assert.match(pin, /^\d+\.\d+\.\d+$/u);
+  const runtimeDir = path.join(repo, "node_modules", runtimePackage);
+  const installed = JSON.parse(await readFile(path.join(runtimeDir, "package.json"), "utf8"));
+  assert.equal(installed.version, pin);
+  const [runtimeArtifact] = JSON.parse(await npm(runtimeDir, ["pack", "--json", "--pack-destination", root])) as Array<{ filename: string }>;
+  assert.ok(runtimeArtifact?.filename);
+  await npm(consumer, ["install", "--no-audit", "--no-fund", "--legacy-peer-deps", "--package-lock",
+    path.join(root, artifact.filename), path.join(root, runtimeArtifact.filename)]);
   const lock = JSON.parse(await readFile(path.join(consumer, "package-lock.json"), "utf8"));
-  assert.deepEqual(Object.keys(lock.packages).sort(), ["", `node_modules/${artifact.name}`]);
+  assert.deepEqual(Object.keys(lock.packages).sort(), ["", `node_modules/${artifact.name}`, `node_modules/${runtimePackage}`].sort());
+  assert.equal(lock.packages[`node_modules/${runtimePackage}`].version, pin);
   const packageDir = await realpath(path.join(consumer, "node_modules", artifact.name));
 
   // Let Pi resolve both resources from the installed manifest, not from this

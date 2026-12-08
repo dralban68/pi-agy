@@ -67,6 +67,7 @@ if [ "$mode" = "crash" ]; then echo "fake agy crashed" >&2; exit 3; fi
 n=0
 while IFS= read -r _line; do
   n=$((n + 1))
+  if [ "$mode" = "record-input" ]; then printf '%s\\n' "$_line" >> "$dir/input.ndjson"; fi
   printf '%s\\n' '{"event":"init","init":{"model":"fake"}}'
   if [ "$mode" = "hang" ] || [ "$mode" = "ready-empty" ]; then continue; fi
   if [ "$mode" = "ready-text" ]; then
@@ -120,6 +121,36 @@ function expectDone(end: DriverTurnEnd): ProviderDriverOutcome {
   if (end.kind !== "done") throw new Error("expected done");
   return end.outcome;
 }
+
+it("writes prompt text as one agy user frame without changing its bytes", async () => {
+  await withPersistentFakeAgy(async ({ bin, setMode }) => {
+    await setMode("record-input");
+    const driver = track(new AgyProviderDriver());
+    const dir = await tempDir();
+    const prompt = '/help\n雪 🦊 "literal"';
+    const result = await driver.turn({ ...profile, dir }, turnOptions({ prompt }));
+    assert.equal(result.kind, "done");
+    const lines = (await readFile(path.join(bin, "input.ndjson"), "utf8")).trimEnd().split("\n");
+    assert.equal(lines.length, 1);
+    assert.deepEqual(JSON.parse(lines[0]!), { event: "user", message: { role: "user", content: prompt } });
+  });
+});
+
+it("uses a buffered terminal result even when the input pipe is already closed", async () => {
+  await withTimingFakeAgy({
+    onSpawn: (_args, child) => {
+      const stdin = new PassThrough();
+      stdin.destroy();
+      Object.assign(child, { stdin });
+    },
+    taskOutput: '{"event":"result","result":{"status":"SUCCESS","response":"buffered"}}\n',
+  }, async () => {
+    const driver = track(new AgyProviderDriver());
+    const result = await awaitWithWatchdog(driver.turn(profile, turnOptions()), "buffered terminal result");
+    assert.equal(expectDone(result).text, "buffered");
+    await driver.close();
+  });
+});
 
 describe("provider cancelled resume settlement", () => {
   it("rejects an empty pre-aborted resume promptly", async () => {

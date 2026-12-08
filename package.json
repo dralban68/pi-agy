@@ -1,6 +1,6 @@
 {
   "name": "@juanbenjumea/pi-agy",
-  "version": "0.10.2",
+  "version": "0.10.3",
   "description": "Antigravity (agy) provider and delegation for Pi — /model picker, background tasks, loopback MCP tool bridge, quota awareness, and repo verification.",
   "type": "module",
   "license": "MIT",
@@ -81,5 +81,8 @@
   },
   "engines": {
     "node": ">=22.19.0"
+  },
+  "dependencies": {
+    "@juanbenjumea/pi-agent-runtime": "0.1.0"
   }
 }
