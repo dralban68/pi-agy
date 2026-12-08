@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { access, realpath } from "node:fs/promises";
+import { access, opendir, realpath } from "node:fs/promises";
 import * as path from "node:path";
 import { promisify } from "node:util";
 
@@ -168,10 +168,29 @@ async function findJustCi(cwd: string, signal?: AbortSignal): Promise<string | n
     );
     if (!justfile) continue;
     if (justfile.split("\n").some((line) => /^(?:alias\s+)?ci\s*(?::|:=)/.test(line))) {
-      return filename;
+      // A case-insensitive lookup can read `Justfile` via `justfile`.
+      // Report the directory entry, not the spelling we happened to try first.
+      return exactDirectorySpelling(cwd, filename, signal);
     }
   }
   return null;
+}
+
+async function exactDirectorySpelling(cwd: string, filename: string, signal?: AbortSignal): Promise<string> {
+  const folded = filename.toLowerCase();
+  let alias: string | undefined;
+  try {
+    // Stream entries so even a large directory is not allocated all at once.
+    for await (const { name } of await opendir(cwd)) {
+      signal?.throwIfAborted();
+      if (name === filename) return name;
+      if (name.toLowerCase() === folded) alias ??= name;
+    }
+  } catch {
+    // A readable marker can be found with a spelling the caller cannot list.
+    signal?.throwIfAborted();
+  }
+  return alias ?? filename;
 }
 
 let justBinaryProbe: Promise<boolean> | undefined;

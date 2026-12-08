@@ -24,6 +24,7 @@
 import { StringDecoder } from "node:string_decoder";
 
 import type { ChildProcess } from "node:child_process";
+import { attachAgentStdio, type AgentStdio } from "@juanbenjumea/pi-agent-runtime";
 
 import { getSpawn, killProcessTree } from "./spawn.js";
 import { collectAgyWarnings } from "./stderr.js";
@@ -155,7 +156,7 @@ const USAGE_BASELINE_LIMIT = 8;
 /** Cap streamed response text per turn. */
 const MAX_TURN_TEXT_CHARS = 512_000;
 const MAX_ACTIVITY_ENTRIES = 32;
-const MAX_STDERR_TAIL_CHARS = 8_000;
+const MAX_STDERR_TAIL_BYTES = 8_000;
 const LIFECYCLE_LIMIT = 24;
 const QUOTA_REJECTION_STATUSES = new Set(["RESOURCE_EXHAUSTED", "RATE_LIMITED", "429"]);
 const QUOTA_REJECTION_DETAIL = /\b(?:resource[_ -]exhausted|rate[_ -]limit(?:ed| exceeded)?|quota[_ ](?:has been )?(?:exhausted|exceeded|reached)|insufficient[_ ]quota|exceed(?:ed|s|ing)? (?:your |the )?quota|(?:http|status(?: code)?|error)[: ]+429)\b/i;
@@ -208,6 +209,7 @@ interface ActiveTurn {
   inactivityTimer?: NodeJS.Timeout;
   suspendedTimer?: NodeJS.Timeout;
   onAbort?: () => void;
+  writeError?: string;
 }
 
 function profileKey(profile: ProviderDriverProfile): string {
@@ -215,7 +217,7 @@ function profileKey(profile: ProviderDriverProfile): string {
 }
 
 export class AgyProviderDriver {
-  private child?: ChildProcess;
+  private worker?: { child: ChildProcess; stdio: AgentStdio };
   private generation = 0;
   private profile?: ProviderDriverProfile;
   private boundConversationId?: string;
@@ -246,7 +248,6 @@ export class AgyProviderDriver {
   private pendingLines: string[] = [];
   private primed = false;
   private static readonly MAX_PENDING_LINES = 64;
-  private stderrTail = "";
   private stderrWarningBuffer = "";
   private readonly stderrWarnings = new Set<string>();
   private stats: ProviderDriverStats = { spawns: 0, turns: 0, reuses: 0, recycles: 0 };
@@ -282,7 +283,7 @@ export class AgyProviderDriver {
       this.interruptTurn(
         turn,
         "timedOut",
-        `agy provider turn went quiet for ${quiet} with no stream activity; the child was stopped`,
+        `agy provider turn went quiet for ${quiet} with no stream activity; the child was stopped${turn.writeError ? ` (stdin: ${turn.writeError})` : ""}`,
       );
     }, limit);
     (turn.inactivityTimer as unknown as { unref?: () => void }).unref?.();
@@ -439,7 +440,7 @@ export class AgyProviderDriver {
     if (!turn || turn.settled || !turn.suspended) {
       throw new Error("agy provider driver has no suspended turn");
     }
-    if (!this.child) throw new Error("agy provider turn lost its process while suspended");
+    if (!this.worker) throw new Error("agy provider turn lost its process while suspended");
     return new Promise<DriverTurnEnd>((resolve, reject) => {
       // Install the phase waiter before registering an abort listener: an
       // already-aborted signal may settle synchronously.
@@ -485,8 +486,8 @@ export class AgyProviderDriver {
 
   snapshot(): ProviderDriverSnapshot {
     return {
-      state: this.child ? (this.active ? "running" : "idle") : "dead",
-      pid: this.child?.pid,
+      state: this.worker ? (this.active ? "running" : "idle") : "dead",
+      pid: this.worker?.child.pid,
       subagents: summarizeObservedSubagents(this.active?.runResult.subagents),
       boundConversationId: this.boundConversationId,
       stats: { ...this.stats },
@@ -524,10 +525,10 @@ export class AgyProviderDriver {
     if (this.closed) return;
     this.idleTimer = setTimeout(() => {
       this.idleTimer = undefined;
-      if (!this.active && this.child) {
+      if (!this.active && this.worker) {
         this.log("idle-reap");
         this.killChild();
-        this.child = undefined;
+        this.worker = undefined;
         this.profile = undefined;
         this.boundConversationId = undefined;
       }
@@ -536,7 +537,7 @@ export class AgyProviderDriver {
   }
 
   private recycleReason(profile: ProviderDriverProfile, resume?: string): string | undefined {
-    if (!this.child || !this.profile) return "no-process";
+    if (!this.worker || !this.profile) return "no-process";
     const bridgeChanged = this.profile.bridgeInstance !== profile.bridgeInstance;
     if (bridgeChanged || profileKey(this.profile) !== profileKey(profile)) {
       if (this.profile.dir !== profile.dir) return "dir-changed";
@@ -555,12 +556,14 @@ export class AgyProviderDriver {
 
   private killChild(): void {
     this.generation += 1;
-    const child = this.child;
-    this.child = undefined;
+    const worker = this.worker;
+    this.worker = undefined;
     this.profile = undefined;
     this.boundConversationId = undefined;
     this.usageBaseline = undefined;
-    if (child) killProcessTree(child);
+    // Keep agy's existing cancellation policy, which also escalates a
+    // process group after its leader exits while tools are still running.
+    if (worker) killProcessTree(worker.child);
   }
 
   private spawn(profile: ProviderDriverProfile, resume?: string, hint?: ValidatedAgyUsage): void {
@@ -591,7 +594,6 @@ export class AgyProviderDriver {
       stdio: ["pipe", "pipe", "pipe"],
       detached: process.platform !== "win32",
     });
-    this.child = child;
     this.profile = profile;
     this.boundConversationId = resume ?? undefined;
     // Fresh processes start at known zero cumulative usage. A resumed
@@ -606,17 +608,11 @@ export class AgyProviderDriver {
     this.discardingRecord = false;
     this.pendingLines = [];
     this.primed = false;
-    this.stderrTail = "";
     this.stderrWarningBuffer = "";
     this.stderrWarnings.clear();
     this.stats.spawns += 1;
     this.log(`spawn:${child.pid ?? "?"}:${resume ? "resume" : "fresh"}`);
 
-    // EPIPE surfaces async; without this listener a write to a dead child
-    // throws uncaught and kills Pi. Deliberately no fail-fast here: the
-    // child's stdout close/exit settles the turn (a terminal envelope
-    // already in the pipe still wins over the transport error), and the
-    // turn timeout bounds a child that stays alive with dead stdin.
     child.stdin?.on("error", (error: Error) => {
       if (generation !== this.generation) return;
       this.log(`stdin-error:${error.message}`);
@@ -625,26 +621,28 @@ export class AgyProviderDriver {
       if (generation !== this.generation) return;
       this.onStdout(data);
     });
-    child.stderr?.on("data", (data: Buffer) => {
-      if (generation !== this.generation) return;
-      const text = data.toString("utf8");
-      this.stderrTail = (this.stderrTail + text).slice(-MAX_STDERR_TAIL_CHARS);
-      // agy warns on stderr when it ignores something we asked for (a mode it
-      // cannot honor, a model it cannot serve). Silence there hid a real
-      // divergence, so warnings become activity on the turn.
-      const collected = collectAgyWarnings(this.stderrWarningBuffer + text, this.stderrWarnings);
-      this.stderrWarningBuffer = collected.buffer;
-      const turn = this.active;
-      if (!turn || turn.settled) return;
-      for (const warning of collected.warnings) this.pushActivity(turn, `agy: ${warning}`);
-      if (collected.authRequired) {
-        // Signed out: the child is waiting on a browser flow that cannot
-        // complete here, so fail now rather than after the silence window.
-        this.pushActivity(turn, AGY_AUTH_PROGRESS);
-        this.killChild();
-        this.abandonTurn(turn, new Error(AGY_AUTH_RECOVERY));
-      }
+    const stdio = attachAgentStdio(child, {
+      stderrTailBytes: MAX_STDERR_TAIL_BYTES,
+      onStderr: (text) => {
+        if (generation !== this.generation) return;
+        // agy warns on stderr when it ignores something we asked for (a mode it
+        // cannot honor, a model it cannot serve). Silence there hid a real
+        // divergence, so warnings become activity on the turn.
+        const collected = collectAgyWarnings(this.stderrWarningBuffer + text, this.stderrWarnings);
+        this.stderrWarningBuffer = collected.buffer;
+        const turn = this.active;
+        if (!turn || turn.settled) return;
+        for (const warning of collected.warnings) this.pushActivity(turn, `agy: ${warning}`);
+        if (collected.authRequired) {
+          // Signed out: the child is waiting on a browser flow that cannot
+          // complete here, so fail now rather than after the silence window.
+          this.pushActivity(turn, AGY_AUTH_PROGRESS);
+          this.killChild();
+          this.abandonTurn(turn, new Error(AGY_AUTH_RECOVERY));
+        }
+      },
     });
+    this.worker = { child, stdio };
     child.on("error", (error: Error) => {
       if (generation !== this.generation) return;
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
@@ -659,7 +657,7 @@ export class AgyProviderDriver {
     child.on("close", (code: number | null) => {
       if (generation !== this.generation) return;
       const wasActive = this.active && !this.active.settled;
-      this.child = undefined;
+      this.worker = undefined;
       this.profile = undefined;
       this.boundConversationId = undefined;
       this.usageBaseline = undefined;
@@ -667,9 +665,8 @@ export class AgyProviderDriver {
       // Abort/timeout paths settle the turn themselves before killing; an
       // unsettled turn here means the child died mid-turn: fail closed.
       if (wasActive) {
-        this.failActive(
-          `agy driver exited mid-turn (code ${code ?? "signal"})${this.stderrTail.trim() ? `: ${this.stderrTail.trim().slice(0, 300)}` : ""}`,
-        );
+        const detail = stdio.stderrTail().trim().slice(0, 300) || this.active?.writeError;
+        this.failActive(`agy driver exited mid-turn (code ${code ?? "signal"})${detail ? `: ${detail}` : ""}`);
       }
     });
   }
@@ -680,12 +677,12 @@ export class AgyProviderDriver {
     hint?: ValidatedAgyUsage,
   ): void {
     const reason = this.recycleReason(profile, resume);
-    if (reason === undefined && this.child) {
+    if (reason === undefined && this.worker) {
       this.stats.reuses += 1;
       this.log("reuse");
       return;
     }
-    if (this.child) {
+    if (this.worker) {
       this.stats.recycles += 1;
       this.stats.lastRecycleReason = reason ?? "unknown";
       this.log(`recycle:${reason ?? "unknown"}`);
@@ -995,8 +992,8 @@ export class AgyProviderDriver {
         );
       }
       this.ensureProcess(profile, options.resumeConversationId, options.usageBaseline);
-      const child = this.child;
-      if (!child) {
+      const worker = this.worker;
+      if (!worker) {
         reject(new Error("agy provider driver has no process"));
         this.armIdleTimer();
         return;
@@ -1043,17 +1040,19 @@ export class AgyProviderDriver {
       (turn.timer as unknown as { unref?: () => void }).unref?.();
       this.armInactivityTimer(turn);
 
-      const line = `${JSON.stringify({
+      if (!worker.child.stdin) {
+        this.settleError(turn, new Error("failed to write to agy driver: agy driver stdin unavailable"));
+        return;
+      }
+      // A terminal envelope already buffered on stdout must win over an
+      // asynchronous stdin fault. close or the turn timers settle failures.
+      void worker.stdio.write({
         event: "user",
         message: { role: "user", content: options.prompt },
-      })}\n`;
-      try {
-        const stdin = child.stdin;
-        if (!stdin) throw new Error("agy driver stdin unavailable");
-        stdin.write(line);
-      } catch (error) {
-        this.settleError(turn, new Error(`failed to write to agy driver: ${error instanceof Error ? error.message : String(error)}`));
-      }
+      }, { signal: options.signal }).catch((error: unknown) => {
+        if (this.worker !== worker || this.active !== turn || turn.settled) return;
+        turn.writeError = (error instanceof Error ? error.message : String(error)).slice(0, 300);
+      });
     });
   }
 }

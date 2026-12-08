@@ -192,6 +192,16 @@ describe("detectVerifyCommandSource", () => {
     });
   });
 
+  it("names the Justfile symlink rather than its differently named target", { skip: process.platform === "win32" }, async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "pi-agy-verify-"));
+    await writeFile(path.join(tmp, "recipes.just"), "ci:\n");
+    await symlink("recipes.just", path.join(tmp, "Justfile"));
+    assert.deepEqual(await detectVerifyCommandSource(tmp, { justAvailable: async () => true }), {
+      command: "just ci",
+      definedIn: "Justfile",
+    });
+  });
+
   it("names package.json for a package script", async () => {
     const tmp = await mkdtemp(path.join(os.tmpdir(), "pi-agy-verify-"));
     await writeFile(

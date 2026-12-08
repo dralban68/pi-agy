@@ -5,6 +5,11 @@ reasoning belong in the commit body. Group by release only; themed subsections a
 for releases big enough to need them.
 -->
 
+## 0.10.3
+
+- Provider turns use the shared Pi agent runtime to write `stream-json` frames and capture bounded UTF-8 stderr diagnostics. The provider keeps its existing process-tree cleanup.
+- The verification approval names the actual Justfile entry on case-insensitive filesystems, including when it is a symlink.
+
 ## 0.10.2
 
 - A turn in which agy's own shell or file-write call was refused now says so after the answer, names the refused tool, and distinguishes a bridge that served its catalog from one agy never attached to. Previously agy ended such a turn as a success and the refusal appeared only as the model's own "I am blocked" prose.
