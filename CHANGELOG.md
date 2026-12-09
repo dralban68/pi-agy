@@ -5,6 +5,10 @@ reasoning belong in the commit body. Group by release only; themed subsections a
 for releases big enough to need them.
 -->
 
+## 0.10.4
+
+- A worker that exits mid-character no longer corrupts the first response from its replacement.
+
 ## 0.10.3
 
 - Provider turns use the shared Pi agent runtime to write `stream-json` frames and capture bounded UTF-8 stderr diagnostics. The provider keeps its existing process-tree cleanup.
