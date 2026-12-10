@@ -287,6 +287,8 @@ export default function piAgyExtension(pi: ExtensionAPI) {
   registerAgyProvider(pi);
   // Persistent driver processes and background runs must not outlive the
   // session (a detached run editing files after exit would be a ghost).
+  // Shutdown is scoped to the ending session: sessions share this module
+  // state, so a child's teardown must not cancel a parent's runs.
   try {
     pi.on?.("session_shutdown", async (_event, ctx) => {
       try {
@@ -295,7 +297,7 @@ export default function piAgyExtension(pi: ExtensionAPI) {
         // Shutdown disposal is best effort; turns still work without it.
       }
       try {
-        await getBackgroundRunner().shutdown();
+        await getBackgroundRunner().shutdown(ctx?.sessionManager.getSessionId());
       } catch {
         // Best effort; the OS reaps anything left.
       }

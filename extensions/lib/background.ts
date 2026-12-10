@@ -42,6 +42,8 @@ export interface BackgroundRunOutcome {
 
 export interface BackgroundStartOptions {
   dir: string;
+  /** Owning Pi session id; scopes shutdown and tool access when sessions share this process. */
+  sessionId?: string;
   summary: string;
   model?: string;
   agent?: string;
@@ -52,6 +54,8 @@ export interface BackgroundStartOptions {
 export interface BackgroundTaskSnapshot {
   handle: string;
   dir: string;
+  /** Pi session that started the run; undefined for programmatic starts. */
+  sessionId?: string;
   summary: string;
   model?: string;
   agent?: string;
@@ -111,6 +115,7 @@ export function formatLiveBackgroundStatus(
 interface TaskRecord {
   handle: string;
   dir: string;
+  sessionId?: string;
   summary: string;
   model?: string;
   agent?: string;
@@ -179,6 +184,7 @@ export class BackgroundTaskRunner {
     const record: TaskRecord = {
       handle,
       dir: options.dir,
+      sessionId: options.sessionId,
       summary: options.summary,
       model: options.model,
       agent: options.agent,
@@ -318,13 +324,20 @@ export class BackgroundTaskRunner {
   }
 
   /**
-   * Abort every running task (session shutdown) and wait for settlement —
-   * bounded, so an abort-ignoring runner can delay but never hang teardown.
+   * Abort running tasks (session shutdown) and wait for settlement — bounded,
+   * so an abort-ignoring runner can delay but never hang teardown.
+   *
+   * Every Pi session in the process shares this runner, so a scoped shutdown
+   * passes the ending session's id and cancels only its own tasks; a child
+   * session's teardown must not reach a parent's detached runs. Tasks without
+   * an owning session survive a scoped shutdown (their owner is unknown, and
+   * a no-id shutdown still catches them). Without an id, every running task
+   * is cancelled as before.
    */
-  async shutdown(): Promise<void> {
+  async shutdown(sessionId?: string): Promise<void> {
     const pending: Array<Promise<void>> = [];
     for (const record of this.tasks.values()) {
-      if (record.state === "running") {
+      if (record.state === "running" && (sessionId === undefined || record.sessionId === sessionId)) {
         record.cancelled = true;
         // Timers are moot past teardown: clear them so abandoned tasks
         // cannot pin the process open after shutdown returns.
@@ -365,6 +378,7 @@ function snapshotOf(record: TaskRecord): BackgroundTaskSnapshot {
   return {
     handle: record.handle,
     dir: record.dir,
+    sessionId: record.sessionId,
     summary: record.summary,
     model: record.model,
     agent: record.agent,

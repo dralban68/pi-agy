@@ -391,6 +391,102 @@ describe("background task runner", () => {
     assert.equal(collected.state, "cancelled");
   });
 
+  it("shutdown(sessionId) cancels only that session's running tasks", async () => {
+    const runner = new BackgroundTaskRunner();
+    const dir = await tempDir("pi-agy-bg-");
+    const gateA = deferred<{ text: string }>();
+    const gateB = deferred<{ text: string }>();
+    const handleA = runner.start({
+      dir,
+      summary: "session a",
+      sessionId: "session-a",
+      timeoutMs: 60_000,
+      run: ({ signal }) => {
+        signal.addEventListener("abort", () => gateA.reject(new Error("aborted")), { once: true });
+        return gateA.promise;
+      },
+    });
+    const handleB = runner.start({
+      dir,
+      summary: "session b",
+      sessionId: "session-b",
+      timeoutMs: 60_000,
+      run: ({ signal }) => {
+        signal.addEventListener("abort", () => gateB.reject(new Error("aborted")), { once: true });
+        return gateB.promise;
+      },
+    });
+    await runner.shutdown("session-a");
+    assert.equal(runner.get(handleA)?.state, "cancelled");
+    assert.equal(runner.get(handleB)?.state, "running", "another session's run must survive a scoped shutdown");
+    gateB.resolve({ text: "b finished" });
+    await settle();
+    assert.equal(runner.collect(handleB).state, "done");
+  });
+
+  it("shutdown(sessionId) leaves tasks without an owning session running", async () => {
+    const runner = new BackgroundTaskRunner();
+    const dir = await tempDir("pi-agy-bg-");
+    const gate = deferred<{ text: string }>();
+    const unowned = runner.start({
+      dir,
+      summary: "unowned",
+      timeoutMs: 60_000,
+      run: ({ signal }) => {
+        signal.addEventListener("abort", () => gate.reject(new Error("aborted")), { once: true });
+        return gate.promise;
+      },
+    });
+    const owned = runner.start({
+      dir,
+      summary: "owned",
+      sessionId: "session-a",
+      timeoutMs: 60_000,
+      run: async () => ({ text: "quick" }),
+    });
+    await settle();
+    await runner.shutdown("session-a");
+    assert.equal(runner.get(owned)?.state, "done");
+    assert.equal(runner.get(unowned)?.state, "running", "an unowned task must survive a scoped shutdown");
+    gate.resolve({ text: "finished" });
+    await settle();
+    runner.collect(unowned);
+  });
+
+  it("shutdown() without an id still cancels every run", async () => {
+    const runner = new BackgroundTaskRunner();
+    const dir = await tempDir("pi-agy-bg-");
+    const gateA = deferred<{ text: string }>();
+    const gateB = deferred<{ text: string }>();
+    const handleA = runner.start({
+      dir,
+      summary: "session a",
+      sessionId: "session-a",
+      timeoutMs: 60_000,
+      run: ({ signal }) => {
+        signal.addEventListener("abort", () => gateA.reject(new Error("aborted")), { once: true });
+        return gateA.promise;
+      },
+    });
+    const handleB = runner.start({
+      dir,
+      summary: "session b",
+      sessionId: "session-b",
+      timeoutMs: 60_000,
+      run: ({ signal }) => {
+        signal.addEventListener("abort", () => gateB.reject(new Error("aborted")), { once: true });
+        return gateB.promise;
+      },
+    });
+    // The owning session is recorded so scoped shutdowns and tool access can
+    // attribute each task to its session.
+    assert.equal(runner.get(handleA)?.sessionId, "session-a");
+    assert.equal(runner.get(handleB)?.sessionId, "session-b");
+    await runner.shutdown();
+    assert.equal(runner.get(handleA)?.state, "cancelled");
+    assert.equal(runner.get(handleB)?.state, "cancelled");
+  });
+
   it("shutdown never hangs on abort-ignoring runners", async () => {
     const runner = new BackgroundTaskRunner({ shutdownTimeoutMs: 400 });
     const dir = await tempDir("pi-agy-bg-");
@@ -628,5 +724,97 @@ describe("background tools", () => {
       ctx,
     );
     assert.deepEqual(listed.details.tasks, []);
+  });
+
+  it("scopes agy_tasks to the calling session's tasks", async () => {
+    const raw =
+      JSON.stringify({
+        event: "result",
+        result: { status: "SUCCESS", response: "session scoped done", conversation_id: "conv-scope" },
+      }) + "\n";
+    await withFakeAgy(raw, async () => {
+      resetPreflightCache();
+      const { tools } = captureTools();
+      const executeTool = findTool(tools, "agy_execute");
+      const tasksTool = findTool(tools, "agy_tasks");
+      const workDir = await tempDir("pi-agy-bg-scope-");
+      const ctxFor = (sessionId: string) =>
+        ({ cwd: workDir, sessionManager: { getSessionId: () => sessionId } }) as unknown as Parameters<
+          CapturedTool["execute"]
+        >[4];
+      const ctxA = ctxFor("session-a");
+      const ctxB = ctxFor("session-b");
+      try {
+        const started = await executeTool.execute(
+          "call-1",
+          { prompt: "scoped job", mode: "plan", background: true },
+          new AbortController().signal,
+          undefined,
+          ctxA,
+        );
+        const handle = started.details.handle as string;
+        // The run is attributed to the session that started it.
+        assert.equal(getBackgroundRunner().get(handle)?.sessionId, "session-a");
+
+        const listedA = await tasksTool.execute(
+          "list-a",
+          { action: "list", dir: workDir },
+          new AbortController().signal,
+          undefined,
+          ctxA,
+        );
+        assert.equal(listedA.details.tasks.length, 1);
+        const listedB = await tasksTool.execute(
+          "list-b",
+          { action: "list", dir: workDir },
+          new AbortController().signal,
+          undefined,
+          ctxB,
+        );
+        assert.equal(listedB.details.tasks.length, 0);
+
+        await assert.rejects(
+          tasksTool.execute("status-b", { action: "status", handle }, new AbortController().signal, undefined, ctxB),
+          /another session/,
+        );
+        await assert.rejects(
+          tasksTool.execute("collect-b", { action: "collect", handle }, new AbortController().signal, undefined, ctxB),
+          /another session/,
+        );
+        await assert.rejects(
+          tasksTool.execute("cancel-b", { action: "cancel", handle }, new AbortController().signal, undefined, ctxB),
+          /another session/,
+        );
+
+        // The owning session keeps full access and collects the outcome.
+        let terminal: { state: string } | undefined;
+        for (let i = 0; i < 100; i++) {
+          const current = await tasksTool.execute(
+            "status-a",
+            { action: "status", handle },
+            new AbortController().signal,
+            undefined,
+            ctxA,
+          );
+          if (current.details.task.state !== "running") {
+            terminal = current.details.task;
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        assert.equal(terminal?.state, "done");
+        const collected = await tasksTool.execute(
+          "collect-a",
+          { action: "collect", handle },
+          new AbortController().signal,
+          undefined,
+          ctxA,
+        );
+        assert.equal(collected.details.task.state, "done");
+        assert.match(collected.content[0].text, /session scoped done/);
+      } finally {
+        await getBackgroundRunner().shutdown();
+      }
+    });
   });
 });
