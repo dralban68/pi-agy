@@ -9,6 +9,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import {
   bridgeUnavailableNote,
+  closeProviderSession,
   describeBridgeListings,
   describeProviderBridges,
   getProviderDriver,
@@ -18,6 +19,7 @@ import {
   resetProviderBridges,
 } from "../extensions/lib/provider.js";
 import { BRIDGE_TOKEN_HEADER, DEFAULT_PARK_ESCALATE_MS } from "../extensions/lib/provider-mcp.js";
+import { PROVIDER_DRIVER_IDLE_MS } from "../extensions/lib/provider-driver.js";
 import { afterEach, describe, it, mock } from "node:test";
 import { fileURLToPath } from "node:url";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat as statPath, symlink, utimes, writeFile } from "node:fs/promises";
@@ -48,8 +50,7 @@ import { checkAgyUsage } from "../extensions/lib/inspect.js";
 import { withDirLock } from "../extensions/lib/lock.js";
 import { AGY_PROVIDER_ID, closeProviderDrivers } from "../extensions/lib/provider.js";
 
-// runProviderTurn shares persistent driver processes per directory: reset
-// between tests so PATH-scoped fakes never cross-talk.
+// Reset persistent provider drivers between tests so PATH-scoped fakes never cross-talk.
 afterEach(async () => {
   await closeProviderDrivers();
 });
@@ -448,6 +449,47 @@ describe("provider streamSimple", () => {
       await waitFor(() => prompts.length >= 2, "cold delta turn");
       assert.equal(prompts[1], "two", "the stored anchor proves the prefix, so only the new message travels");
       assert.equal(getProviderStatus(dir).diagnostics?.promptMode, "delta");
+    });
+  });
+
+  it("resumes each session's own conversation through a shared handler and after a cold start", async () => {
+    await withIsolatedAgentDir(async () => {
+      const dir = await mkdtemp(path.join(os.tmpdir(), "pi-agy-session-resume-"));
+      const factory = createRecordingFactory();
+      const requests: ProviderTurnRequest[] = [];
+      const deps = { dir, entries: [...TEST_CATALOG], runner: makeStaticRunner(async (request) => {
+        requests.push(request);
+        return { text: "ok", truncated: false, activity: [],
+          conversationId: request.resumeConversationId ?? `conv-${requests.length}` };
+      }) };
+      const turn = async (
+        stream: ReturnType<typeof createAgyStreamSimple>, sessionId: string | undefined,
+        messages: ProviderTranscriptMessage[],
+      ) => {
+        const start = factory.events.length;
+        stream({ id: "gemini-3-8-flash" }, messages, { sessionId });
+        await waitForStreamEnd(factory, start);
+        assert.ok(factory.events.slice(start).some((event) => event.type === "done"));
+      };
+      try {
+        const stream = createAgyStreamSimple(factory, deps);
+        const first = [userMessage("first")];
+        const second = [...first, { role: "assistant", content: "ok" }, userMessage("second")];
+        const third = [...second, { role: "assistant", content: "ok" }, userMessage("third")];
+        await turn(stream, undefined, first);
+        await turn(stream, "a", first);
+        await turn(stream, "b", first);
+        await turn(stream, "a", second);
+        await turn(stream, "b", second);
+        const cold = createAgyStreamSimple(factory, deps);
+        await turn(cold, "a", third);
+        await turn(cold, undefined, second);
+        assert.deepEqual(requests.slice(3).map(({ resumeConversationId, prompt }) => [resumeConversationId, prompt]), [
+          ["conv-2", "second"], ["conv-3", "second"], ["conv-2", "third"], ["conv-1", "second"],
+        ]);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
     });
   });
 
@@ -1446,7 +1488,7 @@ async function waitForStreamEnd(factory: { events: Array<Record<string, unknown>
   const deadline = Date.now() + 1_000;
   while (!factory.events.slice(start).some((event) => event.type === "__end")) {
     if (Date.now() >= deadline) throw new Error("timed out waiting for provider stream");
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    await new Promise((resolve) => nativeSetTimeout(resolve, 5));
   }
 }
 
@@ -2889,21 +2931,27 @@ async function withProviderLifecycleProbe(fn: (probe: {
   dir: string; child: FakeChild; driver: ReturnType<typeof getProviderDriver>;
   runner: ProviderTurnRunner; client: Client; factory: ReturnType<typeof createRecordingFactory>;
   controller: AbortController; parks: Array<{ callId: string; toolName: string }>;
-}) => Promise<void>): Promise<void> {
+  stream: ReturnType<typeof createAgyStreamSimple>;
+  nextSpawn: Promise<{ child: FakeChild; configDir: string }>;
+}) => Promise<void>, sessionId?: string): Promise<void> {
   await withIsolatedAgentDir(async () => {
     let configDir = "";
     let spawned!: () => void;
     const ready = new Promise<void>((resolve) => { spawned = resolve; });
+    let spawnedNext!: (spawn: { child: FakeChild; configDir: string }) => void;
+    const nextSpawn = new Promise<{ child: FakeChild; configDir: string }>((resolve) => { spawnedNext = resolve; });
+    let spawnCount = 0;
     await withTimingFakeAgy({ onSpawn: (args, child) => {
       Object.assign(child, { stdin: new PassThrough() });
       for (let i = 0; i < args.length; i++) {
         if (args[i] === "--add-dir" && args[i + 1].includes("pi-agy-bridge")) configDir = args[i + 1];
       }
-      spawned();
+      if (spawnCount++ === 0) spawned();
+      else spawnedNext({ child, configDir });
     } }, async (children) => {
       const dir = await mkdtemp(path.join(os.tmpdir(), "pi-agy-integration-"));
-      const driver = getProviderDriver(dir);
-      const runner = getProviderRunner(dir);
+      const driver = getProviderDriver(dir, sessionId);
+      const runner = getProviderRunner(dir, sessionId);
       const parks: Array<{ callId: string; toolName: string }> = [];
       const notify = driver.notifyPark.bind(driver);
       const parkStub = mock.method(driver, "notifyPark", (park: Parameters<typeof driver.notifyPark>[0]) => { parks.push(park); return notify(park); });
@@ -2916,14 +2964,14 @@ async function withProviderLifecycleProbe(fn: (probe: {
       try {
         stream({ id: "gemini-3-8-flash" }, [{ role: "user", content: [
           { type: "text", text: "look" }, { type: "image", mimeType: "image/png", data: "aGVsbG8=" },
-        ] }], { signal: controller.signal });
+        ] }], { signal: controller.signal, sessionId });
         await awaitWithWatchdog(ready, "default runner spawn", 3000);
         const config = JSON.parse(await readFile(path.join(configDir, ".agents", "mcp_config.json"), "utf8"));
         const server = Object.values(config.mcpServers)[0] as { serverUrl: string; headers: Record<string, string> };
         await awaitWithWatchdog(client.connect(new StreamableHTTPClientTransport(new URL(server.serverUrl), {
           requestInit: { headers: { [BRIDGE_TOKEN_HEADER]: server.headers[BRIDGE_TOKEN_HEADER] } },
         })), "probe MCP connect", 2000);
-        await fn({ dir, driver, runner, client, factory, controller, parks, child: [...children][0] });
+        await fn({ dir, driver, runner, client, factory, controller, parks, stream, nextSpawn, child: [...children][0] });
       } finally {
         controller.abort();
         await awaitWithWatchdog(closeProviderDrivers(), "probe shutdown", 3000);
@@ -2941,6 +2989,76 @@ function callProbeTool(client: Client, name = "read") {
 }
 
 describe("default runner integration ownership", () => {
+  it("shares a runner by directory only when no session ID is supplied", async () => {
+    const dir = process.cwd();
+    const alias = path.join(dir, "sub", "..");
+    assert.equal(getProviderRunner(dir), getProviderRunner(alias));
+    assert.equal(getProviderRunner(dir, "a"), getProviderRunner(alias, "a"));
+    assert.notEqual(getProviderRunner(dir, "a"), getProviderRunner(dir, "b"));
+    assert.notEqual(getProviderRunner(dir), getProviderRunner(dir, "a"));
+    assert.notEqual(getProviderDriver(dir, "a"), getProviderDriver(dir, "b"));
+  });
+
+  it("lets a child park and shut down without disturbing the parked parent", { timeout: 9000 }, async () => {
+    await withProviderLifecycleProbe(async ({ dir, client, factory, stream, nextSpawn, child, runner, parks }) => {
+      const parentTool = callProbeTool(client);
+      await waitForStreamEnd(factory, 0);
+      const start = factory.events.length;
+      const ended = waitForStreamEnd(factory, start);
+      stream({ id: "gemini-3-8-flash" }, [{ role: "user", content: "child task" }], {
+        sessionId: "child",
+        tools: [{ name: "child_tool", description: "Child tool", parameters: { type: "object" } }],
+      });
+      const spawned = await awaitWithWatchdog(Promise.race([
+        nextSpawn,
+        ended.then(() => { throw new Error(JSON.stringify(factory.events.slice(start))); }),
+      ]), "child session spawn", 2000);
+      const config = JSON.parse(await readFile(path.join(spawned.configDir, ".agents", "mcp_config.json"), "utf8"));
+      const server = Object.values(config.mcpServers)[0] as { serverUrl: string; headers: Record<string, string> };
+      const childClient = new Client({ name: "child-probe", version: "1" }, { capabilities: {} });
+      try {
+        await childClient.connect(new StreamableHTTPClientTransport(new URL(server.serverUrl), {
+          requestInit: { headers: { [BRIDGE_TOKEN_HEADER]: server.headers[BRIDGE_TOKEN_HEADER] } },
+        }));
+        const parentTools = await client.listTools();
+        assert.ok(parentTools.tools.some((tool) => tool.name === "read"));
+        assert.ok(!parentTools.tools.some((tool) => tool.name === "child_tool"));
+        const childTool = callProbeTool(childClient, "child_tool");
+        await ended;
+        assert.deepEqual(getProviderStatus(dir).suspended.map(({ toolName }) => toolName), ["read", "child_tool"]);
+        await closeProviderSession("child");
+        assert.equal((await childTool).isError, true);
+        assert.equal(spawned.child.killRequested, true);
+        assert.equal(child.killRequested, false);
+        assert.deepEqual(getProviderStatus(dir).suspended.map(({ toolName }) => toolName), ["read"]);
+        const resumed = runner.resume([{ callId: parks[0].callId, text: "parent result", isError: false }]);
+        assert.equal((await parentTool).isError, undefined);
+        child.stdout.write('{"event":"result","result":{"status":"SUCCESS","response":"parent done"}}\n');
+        assert.equal((await expectRunResult(resumed)).text, "parent done");
+      } finally {
+        await childClient.close();
+      }
+    }, "parent");
+  });
+  it("reaps a finished SDK session even without a shutdown event", { timeout: 7000 }, async (t) => {
+    await withProviderLifecycleProbe(async ({ dir, child, factory }) => {
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      try {
+        const ended = waitForStreamEnd(factory, 0);
+        child.stdout.write('{"event":"result","result":{"status":"SUCCESS","response":"done"}}\n');
+        await ended;
+        assert.equal(peekProviderDriver(dir, "child")?.snapshot().state, "idle");
+        assert.ok(describeProviderBridges().some(({ sessionId, running }) => sessionId === "child" && running));
+        t.mock.timers.tick(PROVIDER_DRIVER_IDLE_MS);
+        assert.equal(child.killRequested, true);
+        assert.equal(peekProviderDriver(dir, "child"), undefined);
+        assert.ok(!describeProviderBridges().some(({ sessionId }) => sessionId === "child"));
+      } finally {
+        t.mock.timers.reset();
+      }
+    }, "child");
+  });
+
   it("fails a running turn when its bridge is reset", { timeout: 7000 }, async () => {
     await withProviderLifecycleProbe(async ({ dir, child, driver, runner, factory }) => {
       await resetProviderBridges();

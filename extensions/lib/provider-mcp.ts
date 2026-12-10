@@ -4,7 +4,7 @@
  * agy reads `.agents/mcp_config.json` from its `--add-dir` directories, so
  * the provider passes a bridge-controlled dir as an extra `--add-dir` — the
  * user's global agy config is never touched. A bridge normally uses a stable
- * workspace-specific directory; if its preferred port is taken, it uses an
+ * directory for its Pi session and workspace; if its preferred port is taken, it uses an
  * instance-specific directory and an ephemeral port.
  *
  * Phase 1 tools are all read-only and served synchronously (no Pi-turn
@@ -13,7 +13,7 @@
  * Mutating Pi-tool bridging (park + shadow toolUse + approval gates) builds
  * on this transport later.
  *
- * Hardening: 127.0.0.1 only, per-process shared-secret header (blocks
+ * Hardening: 127.0.0.1 only, per-bridge shared-secret header (blocks
  * browser CSRF — a simple cross-origin POST cannot set a custom header),
  * 1 MiB body cap, atomic config writes with restrictive modes, and a
  * request handler that degrades to error results instead of ever crashing
@@ -127,6 +127,8 @@ export interface BridgeToolResult {
 export type BridgeParkHandler = (park: BridgePark) => boolean;
 
 export interface StartMcpBridgeOptions {
+  /** Pi session that owns the catalog, park handler, and pending results. */
+  sessionId?: string;
   escalateAfterMs?: number;
   pollWaitMs?: number;
   sessionCap?: number;
@@ -141,7 +143,7 @@ export interface StartMcpBridgeOptions {
 }
 
 /**
- * Start the bridge for a workspace directory. Bind or configuration failure
+ * Start a Pi session's bridge for a workspace directory. Bind or configuration failure
  * cleans up and resolves `undefined`; the caller enforces the tool policy.
  */
 export async function startMcpBridge(
@@ -602,9 +604,9 @@ export async function startMcpBridge(
 
   try {
     await sweepStaleBridgeDirs();
-    const stableDir = stableBridgeConfigDir(dir);
+    const stableDir = stableBridgeConfigDir(dir, options?.sessionId);
     try {
-      await bind(preferredBridgePort(dir));
+      await bind(preferredBridgePort(dir, options?.sessionId));
       configDir = stableDir;
     } catch {
       // Preferred port is taken (another live session for this workspace) or

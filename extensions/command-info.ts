@@ -106,7 +106,7 @@ export async function showBridge(ctx: ExtensionCommandContext, arg?: string): Pr
         ? `running servers (${running.length}):\n${running
             .map(
               (bridge) =>
-                `- ${bridge.dir} · ${bridge.toolCount ?? 0} tools · ${describeBridgeListings(bridge.toolsListed)}${bridge.catalogError ? ` · unusable: ${bridge.catalogError}` : ""}`,
+                `- ${bridge.dir}${bridge.sessionId === undefined ? "" : ` (session ${bridge.sessionId})`} · ${bridge.toolCount ?? 0} tools · ${describeBridgeListings(bridge.toolsListed)}${bridge.catalogError ? ` · unusable: ${bridge.catalogError}` : ""}`,
             )
             .join("\n")}`
         : bridgePolicy === "enabled"

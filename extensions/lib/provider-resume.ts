@@ -12,12 +12,10 @@ import {
 /**
  * Whether the persisted conversation is a continuation of *this* transcript.
  *
- * `last_conversation_id` is per directory, so it answers "newest in this
- * workspace" — not "mine". Resuming on that alone let a second Pi session in
- * the same checkout, or a transcript that came from another provider, inherit
- * and append to a conversation it never took part in. The stored anchor makes
- * the claim checkable: the transcript must still start with exactly the
- * messages that conversation consumed, and must have grown past them.
+ * A matching session ID does not prove continuity after rewinds or model
+ * changes, and callers without an ID share a directory record. The stored
+ * anchor makes the claim checkable: the transcript must start with exactly
+ * the messages that conversation consumed and have grown past them.
  *
  * A record written before anchors existed cannot prove anything, so it is not
  * resumed; a transcript that has not grown past the anchor is not a

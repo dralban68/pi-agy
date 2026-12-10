@@ -64,11 +64,13 @@ import { buildAgyDenySettings, agySettingsPath, readAgyUserPermissions } from ".
 import type { McpBridgeHandle } from "./provider-mcp.js";
 import type { BridgeToolDef } from "./provider-tools.js";
 import {
+  getProviderResume,
   getSession,
+  providerSessionKey,
   saveSession,
   type AgySessionRecord,
 } from "./sessions.js";
-import { AgyProviderDriver, PROVIDER_TURN_TIMEOUT_MS } from "./provider-driver.js";
+import { AgyProviderDriver, PROVIDER_DRIVER_IDLE_MS, PROVIDER_TURN_TIMEOUT_MS } from "./provider-driver.js";
 import { recentProviderQuota } from "./provider-quota.js";
 import { anchorForTurn, planProviderResume, transcriptAnchor, type ConversationSyncState, type ProviderResumeBinding } from "./provider-resume.js";
 export { transcriptContinuesConversation } from "./provider-resume.js";
@@ -223,17 +225,15 @@ export interface ProviderTurnResult {
 }
 
 /**
- * Default runner: driver turns serialized on the per-directory lock so a
- * provider turn can never race a delegation run (or another provider turn)
- * in the same directory. Lock waits count against the turn timeout. One
- * runner per directory, shared across Pi turns so suspended (parked) turns
- * resume on the same driver.
+ * One runner per Pi session and directory, so a parked turn resumes on the
+ * same driver. Initial phases still take the directory lock (shared with
+ * delegation runs); waits count against the turn timeout.
  */
-export function getProviderRunner(dir: string): ProviderTurnRunner {
-  const key = path.resolve(dir);
-  const workspace = ensureProviderWorkspace(key);
+export function getProviderRunner(dir: string, sessionId?: string): ProviderTurnRunner {
+  const key = providerSessionKey(dir, sessionId);
+  const workspace = ensureProviderWorkspace(dir, sessionId);
   if (workspace.runner) return workspace.runner;
-  const driver = getProviderDriver(dir);
+  const driver = getProviderDriver(dir, sessionId);
   interface Operation extends ProviderTurnOwnership {
     driverOwner: symbol;
     failure?: Error;
@@ -244,6 +244,15 @@ export function getProviderRunner(dir: string): ProviderTurnRunner {
     detachBridgeRetirement?: () => void;
   }
   let operation: Operation | undefined;
+  let starting = 0;
+  const scheduleIdleCleanup = () => {
+    if (sessionId === undefined || operation || starting || workspace.idleTimer || providerWorkspaces.get(key) !== workspace) return;
+    // Bare SDK sessions can dispose without emitting session_shutdown.
+    workspace.idleTimer = setTimeout(() => {
+      void closeProviderWorkspace(key, workspace).catch((error) => console.warn("agy provider idle cleanup failed", error));
+    }, PROVIDER_DRIVER_IDLE_MS);
+    workspace.idleTimer.unref?.();
+  };
   const release = (owned: Operation, error: Error): void => {
     owned.failure ??= error;
     owned.detachBridgeRetirement?.();
@@ -257,6 +266,7 @@ export function getProviderRunner(dir: string): ProviderTurnRunner {
       pruneProviderWorkspace(key, current);
       void runImageCleanups(stale.imageCleanups);
     }
+    scheduleIdleCleanup();
   };
   const finishPhase = (owned: Operation, end: Parameters<typeof toRunEnd>[0]): ProviderRunEnd => {
     owned.assertValid();
@@ -279,6 +289,9 @@ export function getProviderRunner(dir: string): ProviderTurnRunner {
   const runner: ProviderTurnRunner = {
     run: (request) => {
       const lockStart = Date.now();
+      starting += 1;
+      clearTimeout(workspace.idleTimer);
+      delete workspace.idleTimer;
       return withDirLock(request.dir, async () => {
         // Reserve before any await or bridge mutation. Resumes stay lock-free,
         // so the workspace lock alone cannot protect this operation's catalog.
@@ -298,8 +311,7 @@ export function getProviderRunner(dir: string): ProviderTurnRunner {
             throw new Error("The agy provider profile changed while preparing the turn. Retry the turn.");
           }
           if (providerWorkspaces.get(key)?.runner !== runner) throw new Error("agy provider driver was closed");
-          const bridgeKey = path.resolve(request.dir);
-          const bridgeState = config.bridgeEnabled ? await ensureProviderBridge(bridgeKey, request.dir) : undefined;
+          const bridgeState = config.bridgeEnabled ? await ensureProviderBridge(workspace) : undefined;
           // A bridge that cannot advertise its catalog is not a bridge. Using
           // it anyway is how a broken import became "the model has no shell":
           // the deny rules applied while the MCP server exposed nothing.
@@ -331,7 +343,7 @@ export function getProviderRunner(dir: string): ProviderTurnRunner {
           const imageRoot = await ensureImageStagingRoot(request.dir).catch(() => undefined);
           owned.assertValid();
           if (providerWorkspaces.get(key)?.runner !== runner) throw new Error("agy provider driver was closed");
-          if (bridgeState && providerWorkspaces.get(bridgeKey)?.bridge?.state !== bridgeState) {
+          if (bridgeState && workspace.bridge?.state !== bridgeState) {
             throw bridgeResetError();
           }
           const fingerprint = bridgeToolsFingerprint(request.bridgedTools);
@@ -390,7 +402,10 @@ export function getProviderRunner(dir: string): ProviderTurnRunner {
           release(owned, error instanceof Error ? error : new Error(String(error)));
           throw error;
         }
-      }, request.signal, request.timeoutMs);
+      }, request.signal, request.timeoutMs).finally(() => {
+        starting -= 1;
+        scheduleIdleCleanup();
+      });
     },
     resume: async (deliveries, callbacks, resumeSignal, resumeTimeoutMs) => {
       // Deliberately lock-free: a parked Pi tool may itself hold the workspace
@@ -494,9 +509,12 @@ interface ProviderBridgeStartup {
 }
 
 interface ProviderWorkspace {
+  dir: string;
+  sessionId?: string;
   driver?: AgyProviderDriver;
   runner?: ProviderTurnRunner;
   bridge?: ProviderBridgeStartup;
+  idleTimer?: NodeJS.Timeout;
   diagnostics?: ProviderDiagnostics;
   /** Owned by the operation awaiting the matching Pi tool results. */
   suspended?: SuspendedTurn;
@@ -505,12 +523,14 @@ interface ProviderWorkspace {
 // Resolve spelling variants (./, ../) before lookup. Symlink aliases remain
 // separate provider workspaces; the directory lock owns full canonicalization.
 const providerWorkspaces = new Map<string, ProviderWorkspace>();
+const closingProviderWorkspaces = new Map<string, Promise<void>>();
 let bridgeReset: Promise<void> | undefined;
 
-function ensureProviderWorkspace(key: string): ProviderWorkspace {
+function ensureProviderWorkspace(dir: string, sessionId?: string): ProviderWorkspace {
+  const key = providerSessionKey(dir, sessionId);
   let workspace = providerWorkspaces.get(key);
   if (!workspace) {
-    workspace = {};
+    workspace = { dir: path.resolve(dir), sessionId };
     providerWorkspaces.set(key, workspace);
   }
   return workspace;
@@ -518,11 +538,13 @@ function ensureProviderWorkspace(key: string): ProviderWorkspace {
 
 /** Keep status-only and retired workspaces out of the registry. */
 function pruneProviderWorkspace(key: string, workspace: ProviderWorkspace): void {
-  if (Object.keys(workspace).length === 0) providerWorkspaces.delete(key);
+  if (!workspace.driver && !workspace.runner && !workspace.bridge && !workspace.diagnostics && !workspace.suspended) {
+    providerWorkspaces.delete(key);
+  }
 }
 
-export function getProviderDriver(dir: string): AgyProviderDriver {
-  const workspace = ensureProviderWorkspace(path.resolve(dir));
+export function getProviderDriver(dir: string, sessionId?: string): AgyProviderDriver {
+  const workspace = ensureProviderWorkspace(dir, sessionId);
   return (workspace.driver ??= new AgyProviderDriver());
 }
 
@@ -535,11 +557,11 @@ async function loadProviderConfig(signal?: AbortSignal) {
   return { lean: config.providerLean === true, bridgeEnabled: bridgePolicy === "enabled" };
 }
 
-async function startProviderBridge(dir: string): Promise<ProviderBridgeState> {
+async function startProviderBridge({ dir, sessionId }: ProviderWorkspace): Promise<ProviderBridgeState> {
   try {
     // Keep the bridge and its MCP SDK off the extension startup path.
     const { startMcpBridge } = await import("./provider-mcp.js");
-    const handle = await startMcpBridge(dir);
+    const handle = await startMcpBridge(dir, { sessionId });
     // The bridge cleans up expected startup errors and returns no handle.
     // That is a failure, not another way to opt out of tool policy.
     return handle
@@ -554,11 +576,13 @@ function bridgeResetError(): Error {
   return new Error("The Pi tool bridge was reset while preparing the provider turn. Retry the turn.");
 }
 
-async function ensureProviderBridge(key: string, dir: string): Promise<ProviderBridgeState> {
-  // The retired server may still own the next server's stable config path.
-  if (bridgeReset) throw bridgeResetError();
-  const workspace = ensureProviderWorkspace(key);
-  const startup = (workspace.bridge ??= { ready: startProviderBridge(dir) });
+async function ensureProviderBridge(workspace: ProviderWorkspace): Promise<ProviderBridgeState> {
+  // A retired server can still own the next server's stable config path.
+  const key = providerSessionKey(workspace.dir, workspace.sessionId);
+  const closing = closingProviderWorkspaces.get(key);
+  if (closing) await closing;
+  if (bridgeReset || providerWorkspaces.get(key) !== workspace) throw bridgeResetError();
+  const startup = (workspace.bridge ??= { ready: startProviderBridge(workspace) });
   const state = await startup.ready;
   // Reset detached this startup and now owns disposing of its result.
   if (workspace.bridge !== startup) throw bridgeResetError();
@@ -657,6 +681,7 @@ export function resetProviderBridges(): Promise<void> {
 
 export interface ProviderBridgeStatus {
   dir: string;
+  sessionId?: string;
   running: boolean;
   toolCount?: number;
   /** How many times agy fetched the catalog; 0 means it never attached. */
@@ -669,12 +694,13 @@ export interface ProviderBridgeStatus {
 export function describeProviderBridges(): ProviderBridgeStatus[] {
   const out: ProviderBridgeStatus[] = [];
   try {
-    for (const [dir, { bridge }] of providerWorkspaces) {
+    for (const { dir, sessionId, bridge } of providerWorkspaces.values()) {
       const state = bridge?.state;
       if (!state) continue;
       const description = state.kind === "ready" ? state.handle.describe() : undefined;
       out.push({
         dir,
+        sessionId,
         running: description?.listening ?? false,
         toolCount: description?.toolCount,
         toolsListed: description?.toolsListed,
@@ -693,9 +719,9 @@ export interface ProviderStatusSuspended {
   modelId: string;
 }
 
-export interface ProviderStatus {
-  dir: string;
-  /** Driver snapshot, when a driver exists for the directory. */
+interface ProviderSessionStatus {
+  sessionId?: string;
+  /** Driver snapshot, when a driver exists for this session. */
   driver?: {
     state: string;
     turns: number;
@@ -712,33 +738,36 @@ export interface ProviderStatus {
   bridgeFailure?: string;
   /** Suspended turns awaiting Pi tool results. */
   suspended: ProviderStatusSuspended[];
-  /** Most recent prompt construction and denied-action observations for this workspace. */
+  /** Most recent prompt construction and denied-action observations for this session. */
   diagnostics?: ProviderDiagnostics;
+}
+
+export interface ProviderStatus extends ProviderSessionStatus {
+  dir: string;
+  /** All session states for the directory. */
+  sessions: ProviderSessionStatus[];
   /** Live image staging dirs process-wide. */
   stagedImages: number;
 }
 
 /** Non-creating driver lookup (status surfaces must not spawn state). */
-export function peekProviderDriver(dir: string): AgyProviderDriver | undefined {
-  return providerWorkspaces.get(path.resolve(dir))?.driver;
+export function peekProviderDriver(dir: string, sessionId?: string): AgyProviderDriver | undefined {
+  return providerWorkspaces.get(providerSessionKey(dir, sessionId))?.driver;
 }
 
-/** Point-in-time provider status for doctor and debugging. Never throws. */
-export function getProviderStatus(dir: string): ProviderStatus {
-  const key = path.resolve(dir);
-  const workspace = providerWorkspaces.get(key);
-  const pending = workspace?.suspended;
+function describeProviderSession(workspace: ProviderWorkspace): ProviderSessionStatus {
+  const { sessionId, suspended: pending } = workspace;
   const suspended: ProviderStatusSuspended[] = pending?.calls.map((call) => ({
     toolCallId: call.toolCallId,
     toolName: call.park.toolName,
     modelId: pending.modelId,
   })) ?? [];
   try {
-    const snapshot = workspace?.driver?.snapshot();
-    const bridgeState = workspace?.bridge?.state;
+    const snapshot = workspace.driver?.snapshot();
+    const bridgeState = workspace.bridge?.state;
     const description = bridgeState?.kind === "ready" ? bridgeState.handle.describe() : undefined;
     return {
-      dir: key,
+      sessionId,
       driver: snapshot
         ? {
             state: snapshot.state,
@@ -760,13 +789,59 @@ export function getProviderStatus(dir: string): ProviderStatus {
           }
         : undefined,
       bridgeFailure: bridgeState?.kind === "failed" ? bridgeState.reason : undefined,
-      diagnostics: workspace?.diagnostics,
+      diagnostics: workspace.diagnostics,
       suspended,
-      stagedImages: getLiveImageStagingCount(),
     };
   } catch {
-    return { dir: key, suspended, stagedImages: 0 };
+    return { sessionId, suspended };
   }
+}
+
+/** Point-in-time provider status for doctor and debugging. Never throws. */
+export function getProviderStatus(dir: string): ProviderStatus {
+  const key = path.resolve(dir);
+  const sessions = [...providerWorkspaces.values()]
+    .filter((workspace) => workspace.dir === key)
+    .map(describeProviderSession);
+  return {
+    ...(sessions.find((session) => session.sessionId === undefined) ?? sessions[0]),
+    dir: key,
+    sessions,
+    suspended: sessions.flatMap((session) => session.suspended),
+    stagedImages: getLiveImageStagingCount(),
+  };
+}
+
+async function closeProviderWorkspace(key: string, workspace: ProviderWorkspace): Promise<void> {
+  if (providerWorkspaces.get(key) !== workspace) return;
+  providerWorkspaces.delete(key);
+  clearTimeout(workspace.idleTimer);
+  const { bridge, driver, suspended } = workspace;
+  delete workspace.bridge;
+  // A second retirement can overtake a replacement that never got to start.
+  const previous = closingProviderWorkspaces.get(key);
+  const closing = (async () => {
+    await driver?.close();
+    if (suspended) await runImageCleanups(suspended.imageCleanups);
+    const state = await bridge?.ready;
+    if (state?.kind === "ready") await state.handle.stop();
+  })();
+  const tracked = Promise.all([previous, closing]).then(() => undefined);
+  closingProviderWorkspaces.set(key, tracked);
+  try {
+    await tracked;
+  } finally {
+    if (closingProviderWorkspaces.get(key) === tracked) closingProviderWorkspaces.delete(key);
+  }
+}
+
+/** Close only an outgoing Pi session's work, including its private bridges. */
+export async function closeProviderSession(sessionId?: string): Promise<void> {
+  const closing: Promise<void>[] = [];
+  for (const [key, workspace] of providerWorkspaces) {
+    if (workspace.sessionId === sessionId) closing.push(closeProviderWorkspace(key, workspace));
+  }
+  await Promise.all(closing);
 }
 
 /** Kill all driver processes and drop them; the next turn respawns lazily. */
@@ -774,6 +849,8 @@ export async function closeProviderDrivers(): Promise<void> {
   const drivers: AgyProviderDriver[] = [];
   for (const [key, workspace] of providerWorkspaces) {
     if (workspace.driver) drivers.push(workspace.driver);
+    clearTimeout(workspace.idleTimer);
+    delete workspace.idleTimer;
     delete workspace.driver;
     delete workspace.runner;
     delete workspace.suspended;
@@ -783,7 +860,7 @@ export async function closeProviderDrivers(): Promise<void> {
   }
   await clearImageStaging();
   await Promise.all(drivers.map((driver) => driver.close()));
-  await resetProviderBridges();
+  await Promise.all([resetProviderBridges(), ...closingProviderWorkspaces.values()]);
 }
 
 export interface AgyProviderStreamDeps {
@@ -804,6 +881,7 @@ export interface AgyStreamSimpleModel {
 }
 
 export interface AgyStreamSimpleOptions {
+  sessionId?: string;
   signal?: AbortSignal;
   reasoning?: AgyThinkingLevel;
   /** Active Pi tools for this turn (bridged into agy). */
@@ -954,10 +1032,11 @@ export function createAgyStreamSimple(
   messages: ProviderTranscriptMessage[],
   options?: AgyStreamSimpleOptions,
 ) => AgyEventStream {
-  const resumeByModel = new Map<string, ProviderResumeBinding>();
-  const syncByModel = new Map<string, ConversationSyncState>();
+  const continuityBySession = new WeakMap<ProviderWorkspace, {
+    resumeByModel: Map<string, ProviderResumeBinding>;
+    syncByModel: Map<string, ConversationSyncState>;
+  }>();
   let footerOwner: symbol | undefined;
-  const getRunner = (dir: string): ProviderTurnRunner => deps.runner ?? getProviderRunner(dir);
 
   return (model, messages, options) => {
     const stream = factory.createStream();
@@ -1011,6 +1090,17 @@ export function createAgyStreamSimple(
 
       stream.push({ type: "start", partial: output });
       const dir = deps.dir ?? process.cwd();
+      const sessionId = options?.sessionId;
+      const skey = providerSessionKey(dir, sessionId);
+      const workspace = ensureProviderWorkspace(dir, sessionId);
+      // A new turn can be preparing its prompt before runner.run clears this timer.
+      workspace.idleTimer?.refresh();
+      let continuity = continuityBySession.get(workspace);
+      if (!continuity) {
+        continuity = { resumeByModel: new Map(), syncByModel: new Map() };
+        continuityBySession.set(workspace, continuity);
+      }
+      const { resumeByModel, syncByModel } = continuity;
       const signal = options?.signal ?? new AbortController().signal;
       // Image staging owned by this invocation until terminal settle; a
       // park transfers ownership into the suspension entry. Declared here
@@ -1112,8 +1202,7 @@ export function createAgyStreamSimple(
           },
         };
 
-        const runner = getRunner(dir);
-        const skey = path.resolve(dir);
+        const runner = deps.runner ?? getProviderRunner(dir, sessionId);
         const prior = providerWorkspaces.get(skey)?.suspended;
         const deliveredByCall = prior
           ? prior.calls.map((call) => ({
@@ -1192,7 +1281,7 @@ export function createAgyStreamSimple(
           if (prior && prior.calls.some((call) => hasUserMessageAfterToolCall(messages, call.toolCallId))) {
             // Our own transcript moved on without delivering (abort, reject,
             // retry): cancel the stale suspension and start fresh instead
-            // of bricking the directory behind the suspended guard.
+            // of blocking the session behind the suspended guard.
             dropWorkspaceSuspension(skey);
             try {
               runner.cancel(prior.ownership);
@@ -1208,7 +1297,7 @@ export function createAgyStreamSimple(
           let stored: AgySessionRecord | undefined;
           if (hasPriorAssistantTurn) {
             try {
-              stored = await getSession(dir);
+              stored = await getProviderResume(dir, sessionId);
             } catch {
               // Session-store failures must never block a turn.
             }
@@ -1256,7 +1345,8 @@ export function createAgyStreamSimple(
             ...(resume.conversationRestarted ? { conversationRestarted: true } : {}),
             deniedActions: providerWorkspaces.get(skey)?.diagnostics?.deniedActions,
           };
-          ensureProviderWorkspace(skey).diagnostics = turnDiagnostics;
+          if (providerWorkspaces.get(skey) !== workspace) throw new Error("agy provider session was closed");
+          workspace.diagnostics = turnDiagnostics;
           // Capture before execution: later invocations can resolve a different
           // profile while this child remains parked on its original target.
           executedRawModelId = validateAgyModelId(
@@ -1307,7 +1397,8 @@ export function createAgyStreamSimple(
             });
           }
           end.ownership?.assertValid();
-          ensureProviderWorkspace(skey).suspended = {
+          if (providerWorkspaces.get(skey) !== workspace) throw new Error("agy provider session was closed");
+          workspace.suspended = {
             runner,
             ownership: end.ownership,
             calls,
@@ -1447,6 +1538,7 @@ export function createAgyStreamSimple(
                     ...(result.usageSnapshot ? { usageSnapshot: result.usageSnapshot } : {}),
                   })
                 : { ...consumed, ...(lean ? { provider_lean: true } : {}) },
+              sessionId,
             );
           } catch {
             // Recording failures must never fail a completed turn.

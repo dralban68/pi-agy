@@ -122,9 +122,9 @@ Two consequences worth recording:
 Fixes: the staging root is a stable, verified directory under the temp dir (not a
 symlink, a directory, owned by this user — otherwise it falls back to a private
 `mkdtemp`), with a 24-hour sweep of stale workspace scopes; the bridge prefers a
-workspace-derived port and a workspace-derived config dir, and falls back to the
-old per-process dir and an ephemeral port when that port is already taken by
-another live session in the same workspace.
+stable port and config dir derived from workspace and Pi session ID (just the
+workspace when no ID is supplied). If that port is taken, it uses a unique
+config dir and an ephemeral port.
 
 ## What is still not claimed
 
@@ -151,8 +151,8 @@ adding a per-process directory would reproduce the same bug).
 - Live: `npm run test:provider` (warm child, two turns) reports
   `input 2119 + cache_read 8140`; the cold-resume table above came from raw `agy`
   probes plus provider runs, and the final row is a real provider cold resume.
-- Tests: the bridge's config dir and port are stable per workspace and fall back
-  when the port is taken; the staging root is stable across a re-resolve and
+- Tests: the bridge's config dir and port are stable for a provider session and
+  fall back when the port is taken; the staging root is stable across a re-resolve and
   refuses a planted symlink.
 
 ## Risks
@@ -161,8 +161,8 @@ adding a per-process directory would reproduce the same bug).
   It is bounded by the same fingerprint comparisons as a live turn, so the worst
   case is an extra full prompt — never a wrong delta — and the record is dropped
   when it names another conversation.
-- Two Pi sessions in one directory share `agy-sessions.json`; the last writer
-  wins. Fingerprint validation degrades that to a full prompt.
+- Pi sessions in one directory share `agy-sessions.json`, but each session ID
+  has its own resume record. Directory-wide history remains shared.
 - Conversation counters are cumulative per the measurement above. If a future
   `agy` build resets them per process, `diffAgyUsage` returns `undefined` on the
   regression and the turn re-primes — a blank usage row, not a wrong one.

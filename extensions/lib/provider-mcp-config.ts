@@ -37,31 +37,33 @@ export function allocateBridgeConfigDir(): string {
   return path.join(bridgeBaseDir(), `bridge-${process.pid}-${bridgeSequence}`);
 }
 
-/** Workspace hash used for the stable dir and the preferred port. */
-function workspaceKey(workspaceDir: string): string {
-  return createHash("sha256").update(path.resolve(workspaceDir)).digest("hex");
+/** Scope the stable dir and preferred port to the provider's Pi session. */
+function workspaceKey(workspaceDir: string, sessionId?: string): string {
+  const dir = path.resolve(workspaceDir);
+  const key = sessionId === undefined ? dir : JSON.stringify([dir, sessionId]);
+  return createHash("sha256").update(key).digest("hex");
 }
 
 /**
- * Path agy sees for this workspace's bridge config. It must be *stable across
+ * Path agy sees for this provider session's bridge config. It must be *stable across
  * processes*: every agy child receives it in `--add-dir`, so a per-process name
  * changes the workspace surface agy is given and busts the upstream prompt
  * cache on the next resumed turn. Measured on 1.5.15: a cold resume read 0
  * cached tokens with a per-process path and ~7.3k with a stable one (the port
  * inside the config file made no difference).
  */
-export function stableBridgeConfigDir(workspaceDir: string): string {
-  return path.join(bridgeBaseDir(), `ws-${workspaceKey(workspaceDir).slice(0, 16)}`);
+export function stableBridgeConfigDir(workspaceDir: string, sessionId?: string): string {
+  return path.join(bridgeBaseDir(), `ws-${workspaceKey(workspaceDir, sessionId).slice(0, 16)}`);
 }
 
 /**
- * Port to try first: stable per workspace for the same reason, chosen from the
- * dynamic range. If it is taken — another Pi process serving this workspace —
+ * Port to try first: stable per session and workspace, chosen from the
+ * dynamic range. If it is taken (including a hash collision),
  * the caller falls back to a unique dir and an ephemeral port, which is the
  * case the per-process name existed for.
  */
-export function preferredBridgePort(workspaceDir: string): number {
-  const hash = createHash("sha256").update(workspaceKey(workspaceDir)).digest();
+export function preferredBridgePort(workspaceDir: string, sessionId?: string): number {
+  const hash = createHash("sha256").update(workspaceKey(workspaceDir, sessionId)).digest();
   return 49_152 + (hash.readUInt32BE(0) % 16_000);
 }
 

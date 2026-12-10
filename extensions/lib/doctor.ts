@@ -396,7 +396,7 @@ function withSetupHint(detail: string): string {
 
 async function providerCheck(cwd: string, signal?: AbortSignal): Promise<AgyDoctorCheck> {
   try {
-    const status = getProviderStatus(cwd);
+    const runtime = getProviderStatus(cwd);
     // The Config check owns config errors; a bad file must not hide runtime state.
     const bridgeSetting = await loadAgyConfigState(undefined, signal).then(
       (loaded) => loaded.status === "unreadable" ? ("unreadable" as const) : loaded.bridgePolicy,
@@ -404,71 +404,79 @@ async function providerCheck(cwd: string, signal?: AbortSignal): Promise<AgyDoct
     );
     throwIfCancelled(signal);
     const catalog = getProviderCatalogProvenance();
-    const parts: string[] = [];
-    if (status.driver) {
-      const stats = status.driver;
-      parts.push(
-        `driver ${stats.state} · ${stats.turns} turn${stats.turns === 1 ? "" : "s"}` +
-        ` (${stats.reuses} reuse${stats.reuses === 1 ? "" : "s"}, ${stats.recycles} recycle${stats.recycles === 1 ? "" : "s"}` +
-        `${stats.lastRecycleReason ? `: ${stats.lastRecycleReason}` : ""})`,
-      );
-    } else {
-      parts.push("driver idle (no provider turns yet)");
-    }
-    parts.push(bridgeSetting === "unreadable"
-      ? "bridge state unknown (config unreadable)"
-      : bridgeSetting === "invalid"
-      ? "bridge state unknown (providerBridge must be boolean)"
-      : bridgeSetting === "disabled"
-      ? "bridge disabled by configuration"
-      : status.bridgeFailure
-      ? `bridge failed: ${status.bridgeFailure}`
-      : status.bridge?.listening
-        ? status.bridge.catalogError
-          ? `bridge listening but unusable (${status.bridge.toolCount} tools): ${status.bridge.catalogError}`
-          : `bridge listening (${status.bridge.toolCount} tools, ${describeBridgeListings(status.bridge.toolsListed)}${status.bridge.pendingResults ? `, ${status.bridge.pendingResults} pending` : ""})`
-        : status.bridge
-          ? "bridge started, listener unavailable"
-          : "bridge configured, not started");
-    if (status.driver && status.driver.turns > 0) parts.push("provider used");
-    // Only while a turn is live: a finished turn's children are history.
-    if (status.driver?.subagents && status.driver.state === "running") {
-      parts.push(formatSubagentCounts(status.driver.subagents));
-    }
-    const diagnostics = status.diagnostics;
-    if (diagnostics?.promptMode === "delta") {
-      parts.push("last prompt: new messages only (delta)");
-    } else if (diagnostics?.promptMode === "full") {
-      const restarted = diagnostics.conversationRestarted ? "; started fresh" : "";
-      parts.push(`last prompt: full context${diagnostics.promptFallbackReason ? ` (${diagnostics.promptFallbackReason}${restarted})` : ""}`);
-    }
-    if (diagnostics?.cacheReadTokens !== undefined) {
-      parts.push(`last turn: ${diagnostics.cacheReadTokens} cache-read tokens`);
-    }
-    if (diagnostics) {
-      parts.push(diagnostics.deniedActions === undefined
-        ? "denied-action count not reported"
-        : `${diagnostics.deniedActions} denied action(s) reported last turn`);
-      // Separate from agy's own count: a refusal by pi-agy's session policy
-      // does not appear there, and this is the one the user had to diagnose
-      // from the model's prose alone.
-      if (diagnostics.nativeDenials?.length) {
-        parts.push(`policy refused ${diagnostics.nativeDenials.join(", ")} last turn`);
+    const describeSession = (status: (typeof runtime.sessions)[number]): string => {
+      const parts: string[] = [];
+      if (status.driver) {
+        const stats = status.driver;
+        parts.push(
+          `driver ${stats.state} · ${stats.turns} turn${stats.turns === 1 ? "" : "s"}` +
+          ` (${stats.reuses} reuse${stats.reuses === 1 ? "" : "s"}, ${stats.recycles} recycle${stats.recycles === 1 ? "" : "s"}` +
+          `${stats.lastRecycleReason ? `: ${stats.lastRecycleReason}` : ""})`,
+        );
+      } else {
+        parts.push("driver idle (no provider turns yet)");
       }
-    }
+      parts.push(bridgeSetting === "unreadable"
+        ? "bridge state unknown (config unreadable)"
+        : bridgeSetting === "invalid"
+        ? "bridge state unknown (providerBridge must be boolean)"
+        : bridgeSetting === "disabled"
+        ? "bridge disabled by configuration"
+        : status.bridgeFailure
+        ? `bridge failed: ${status.bridgeFailure}`
+        : status.bridge?.listening
+          ? status.bridge.catalogError
+            ? `bridge listening but unusable (${status.bridge.toolCount} tools): ${status.bridge.catalogError}`
+            : `bridge listening (${status.bridge.toolCount} tools, ${describeBridgeListings(status.bridge.toolsListed)}${status.bridge.pendingResults ? `, ${status.bridge.pendingResults} pending` : ""})`
+          : status.bridge
+            ? "bridge started, listener unavailable"
+            : "bridge configured, not started");
+      if (status.driver && status.driver.turns > 0) parts.push("provider used");
+      // Only while a turn is live: a finished turn's children are history.
+      if (status.driver?.subagents && status.driver.state === "running") {
+        parts.push(formatSubagentCounts(status.driver.subagents));
+      }
+      const diagnostics = status.diagnostics;
+      if (diagnostics?.promptMode === "delta") {
+        parts.push("last prompt: new messages only (delta)");
+      } else if (diagnostics?.promptMode === "full") {
+        const restarted = diagnostics.conversationRestarted ? "; started fresh" : "";
+        parts.push(`last prompt: full context${diagnostics.promptFallbackReason ? ` (${diagnostics.promptFallbackReason}${restarted})` : ""}`);
+      }
+      if (diagnostics?.cacheReadTokens !== undefined) {
+        parts.push(`last turn: ${diagnostics.cacheReadTokens} cache-read tokens`);
+      }
+      if (diagnostics) {
+        parts.push(diagnostics.deniedActions === undefined
+          ? "denied-action count not reported"
+          : `${diagnostics.deniedActions} denied action(s) reported last turn`);
+        // Separate from agy's own count: a refusal by pi-agy's session policy
+        // does not appear there, and this is the one the user had to diagnose
+        // from the model's prose alone.
+        if (diagnostics.nativeDenials?.length) {
+          parts.push(`policy refused ${diagnostics.nativeDenials.join(", ")} last turn`);
+        }
+      }
+      if (status.suspended.length > 0) {
+        const names = status.suspended.map((entry) => entry.toolName).join(", ");
+        parts.push(`${status.suspended.length} suspended awaiting Pi tools (${names})`);
+      }
+      return parts.join(" · ");
+    };
+    const sessions = runtime.sessions.length ? runtime.sessions : [runtime];
+    const parts = sessions.map((session) => {
+      const detail = describeSession(session);
+      return sessions.length === 1 ? detail : `${session.sessionId ?? "no session ID"}: ${detail}`;
+    });
     parts.push(catalog.source === "empty"
       ? "catalog empty"
       : `catalog ${catalog.source} (${catalog.count} models${catalog.ageMs === undefined ? "" : `, observed ${Math.floor(catalog.ageMs / 60_000)}m ago`})`);
-    if (status.suspended.length > 0) {
-      const names = status.suspended.map((entry) => entry.toolName).join(", ");
-      parts.push(`${status.suspended.length} suspended awaiting Pi tools (${names})`);
-    }
-    if (status.stagedImages > 0) {
-      parts.push(`${status.stagedImages} staged image dirs live`);
+    if (runtime.stagedImages > 0) {
+      parts.push(`${runtime.stagedImages} staged image dirs live`);
     }
     return {
       name: "Provider",
-      status: status.driver ? "ok" : "info",
+      status: sessions.some((session) => session.driver) ? "ok" : "info",
       detail: parts.join(" · "),
     };
   } catch (error) {

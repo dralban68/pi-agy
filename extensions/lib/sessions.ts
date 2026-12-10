@@ -29,13 +29,10 @@ export interface AgyConversationEntry {
 /**
  * Fingerprint of the Pi transcript an agy conversation last consumed.
  *
- * `last_conversation_id` is stored per directory, so without this the record
- * says "the newest conversation in this workspace", not "the conversation this
- * transcript is a continuation of". Two Pi sessions in one checkout, or a
- * transcript that came from a different provider, would resume a conversation
- * they never took part in and append to it. A record written before this field
- * existed carries no anchor and therefore cannot be proven, so it is not
- * resumed.
+ * A saved conversation is only safe to resume if this transcript still
+ * contains the messages it consumed. This also protects callers that have no
+ * Pi session ID and share a directory record. Records without anchors cannot
+ * prove continuity.
  */
 export interface TranscriptAnchor {
   /** Number of non-system transcript messages the conversation consumed. */
@@ -107,6 +104,8 @@ export interface AgySessionRecord {
   last_raw_model_id?: AgyModelId;
   last_agent?: string;
   updated_at?: string;
+  /** Retain the no-ID provider resume when a scoped turn becomes the directory's latest run. */
+  unscoped_provider_resume?: Omit<AgySessionRecord, "history" | "unscoped_provider_resume">;
   /** Recent conversations for the directory, most recent first. */
   history?: AgyConversationEntry[];
 }
@@ -136,6 +135,12 @@ function waitForStoreLockRetry(signal?: AbortSignal): Promise<void> {
 
 type SessionStore = Record<string, AgySessionRecord>;
 
+/** A tuple key cannot collide with a legacy absolute directory key. */
+export function providerSessionKey(dir: string, sessionId?: string): string {
+  const resolved = path.resolve(dir);
+  return sessionId === undefined ? resolved : JSON.stringify([resolved, sessionId]);
+}
+
 export function getDefaultStorePath(): string {
   const agentDir =
     process.env.PI_CODING_AGENT_DIR?.trim() || path.join(os.homedir(), ".pi", "agent");
@@ -164,7 +169,7 @@ export function snapshotFromAnchor(
 }
 
 export interface AgySessionStore {
-  getSession(dir: string): Promise<AgySessionRecord | undefined>;
+  getSession(dir: string, sessionId?: string): Promise<AgySessionRecord | undefined>;
   getHistory(dir: string): Promise<AgyConversationEntry[]>;
   saveSession(
     dir: string,
@@ -176,6 +181,7 @@ export interface AgySessionStore {
     rawModelId?: AgyModelId,
     /** Proof of which transcript this conversation consumed; see TranscriptAnchor. */
     anchor?: TranscriptAnchor,
+    sessionId?: string,
   ): Promise<void>;
 }
 
@@ -235,10 +241,10 @@ export function createSessionStore(
     );
   }
 
-  async function getSession(dir: string): Promise<AgySessionRecord | undefined> {
+  async function getSession(dir: string, sessionId?: string): Promise<AgySessionRecord | undefined> {
     try {
       const store = await loadStore();
-      return store[path.resolve(dir)];
+      return store[providerSessionKey(dir, sessionId)];
     } catch (error) {
       if (isCorruptStoreError(error)) return undefined;
       throw error;
@@ -363,6 +369,7 @@ export function createSessionStore(
     agent?: string,
     rawModelId?: AgyModelId,
     anchor?: TranscriptAnchor,
+    sessionId?: string,
   ): Promise<void> {
     if (rawModelId !== undefined) validateAgyModelId(rawModelId);
     const operation = waitForMutation(signal).then(() =>
@@ -371,16 +378,27 @@ export function createSessionStore(
         const key = path.resolve(dir);
         const record = store[key] ?? {};
         const updatedAt = new Date().toISOString();
-        store[key] = {
+        const latest: AgySessionRecord = {
           last_conversation_id: conversationId,
-          ...(anchor ? { last_transcript_anchor: anchor } : {}),
           last_model: model,
           ...(rawModelId ? { last_raw_model_id: rawModelId } : {}),
           last_agent: agent,
           updated_at: updatedAt,
+        };
+        const resume = { ...latest, ...(anchor ? { last_transcript_anchor: anchor } : {}) };
+        if (sessionId !== undefined) store[providerSessionKey(dir, sessionId)] = resume;
+        // Explicit delegation/history still see the latest directory runs, but
+        // an unscoped provider must not automatically resume a scoped record.
+        const { history, unscoped_provider_resume: savedUnscoped, ...previous } = record;
+        const unscopedResume = sessionId !== undefined
+          ? (savedUnscoped ?? (previous.last_transcript_anchor ? previous : undefined))
+          : undefined;
+        store[key] = {
+          ...(sessionId === undefined ? resume : latest),
+          ...(unscopedResume ? { unscoped_provider_resume: unscopedResume } : {}),
           history: [
             { conversation_id: conversationId, model, ...(rawModelId ? { raw_model_id: rawModelId } : {}), agent, updated_at: updatedAt, summary },
-            ...(Array.isArray(record.history) ? record.history : []).filter(
+            ...(Array.isArray(history) ? history : []).filter(
               (entry) =>
                 entry &&
                 typeof entry.conversation_id === "string" &&
@@ -403,8 +421,13 @@ export function createSessionStore(
 
 const defaultStore = createSessionStore();
 
-export function getSession(dir: string): Promise<AgySessionRecord | undefined> {
-  return defaultStore.getSession(dir);
+export function getSession(dir: string, sessionId?: string): Promise<AgySessionRecord | undefined> {
+  return defaultStore.getSession(dir, sessionId);
+}
+
+export async function getProviderResume(dir: string, sessionId?: string): Promise<AgySessionRecord | undefined> {
+  const record = await getSession(dir, sessionId);
+  return sessionId === undefined ? record?.unscoped_provider_resume ?? record : record;
 }
 
 export function getHistory(dir: string): Promise<AgyConversationEntry[]> {
@@ -420,6 +443,7 @@ export function saveSession(
   agent?: string,
   rawModelId?: AgyModelId,
   anchor?: TranscriptAnchor,
+  sessionId?: string,
 ): Promise<void> {
-  return defaultStore.saveSession(dir, conversationId, model, signal, summary, agent, rawModelId, anchor);
+  return defaultStore.saveSession(dir, conversationId, model, signal, summary, agent, rawModelId, anchor, sessionId);
 }

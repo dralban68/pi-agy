@@ -10,7 +10,7 @@ import {
   type SimpleStreamOptions,
 } from "@earendil-works/pi-ai";
 import { registerAgyCommand } from "./commands.js";
-import { closeProviderDrivers } from "./lib/provider.js";
+import { closeProviderSession } from "./lib/provider.js";
 import { formatLiveBackgroundStatus } from "./lib/background.js";
 import { getBackgroundRunner, registerAgyTools } from "./tools.js";
 
@@ -172,6 +172,7 @@ function registerAgyProvider(pi: ExtensionAPI): void {
       context.messages as unknown as ProviderTranscriptMessage[],
       {
         signal: options?.signal,
+        sessionId: options?.sessionId,
         reasoning: options?.reasoning,
         tools: getCurrentTools(context.messages) as unknown as ProviderToolSource[],
       },
@@ -287,9 +288,9 @@ export default function piAgyExtension(pi: ExtensionAPI) {
   // Persistent driver processes and background runs must not outlive the
   // session (a detached run editing files after exit would be a ghost).
   try {
-    pi.on?.("session_shutdown", async () => {
+    pi.on?.("session_shutdown", async (_event, ctx) => {
       try {
-        await closeProviderDrivers();
+        await closeProviderSession(ctx?.sessionManager.getSessionId());
       } catch {
         // Shutdown disposal is best effort; turns still work without it.
       }
